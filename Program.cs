@@ -1002,7 +1002,7 @@ internal static class Program
         var previous = LoadRunStatus();
         var balanceRead = ReadApiBalanceSafely(session, config);
         var currentBalance = balanceRead.Verified ? balanceRead.Balance : lastKnownBalance;
-        var activityCreditsTotal = (previous?.ActivityCreditsRecordedTotal ?? 0) + (growth?.CreditsGained ?? 0);
+        var activityCreditsTotal = AccumulateActivityCredits(previous?.ActivityCreditsRecordedTotal, growth);
         RecordRunStatus(new RunStatus
         {
             UpdatedAt = DateTimeOffset.Now,
@@ -1038,10 +1038,10 @@ internal static class Program
         var growthText = growth is null || growth.Idle ? "" : "\n成长中心：" + growth.Report;
         var balanceSourceNote = balanceRead.Verified ? "余额接口实时" :
             !string.IsNullOrWhiteSpace(lastKnownBalance) ? "最近缓存" : "尚未读取";
-        var checkInTotal = result.CheckInCreditsTotal ?? previous?.CheckInCreditsTotal ?? "未读取到";
+        var checkInTotal = result.CheckInCreditsTotal ?? RunStatusCheckInCredits.Resolve(previous) ?? "未读取到";
         Notify(isManualTest ? "WorkBuddy 手动测试" : "WorkBuddy 自动领取",
             $"{result.Message}{reward}{streak}\n当前余额：{currentBalance ?? "未读取到"}（{balanceSourceNote}）" +
-            $"\n签到累计领取：{checkInTotal} 积分\n活动积分：本轮 +{growth?.CreditsGained ?? 0}，本工具累计 {activityCreditsTotal}" +
+            $"\n签到累计（服务端）：{checkInTotal} 积分\n活动积分：本轮 +{growth?.CreditsGained ?? 0}，本机记录累计 {FormatActivityCreditsTotal(activityCreditsTotal)}" +
             $"\n尝试：{attempt}/{maxAttempts}{growthText}",
             growth?.NeedsAttention == true ? ToolTipIcon.Warning : ToolTipIcon.Info);
         Log("接口快速通道完成: " + result.Message);
@@ -1172,7 +1172,7 @@ internal static class Program
                 ? previous?.GrowthModules
                 : new Dictionary<string, string>(result.Modules, StringComparer.Ordinal),
             StreakDays = daily?.StreakDays ?? previous?.StreakDays,
-            CheckInCreditsTotal = daily?.CheckInCreditsTotal ?? previous?.CheckInCreditsTotal,
+            CheckInCreditsTotal = daily?.CheckInCreditsTotal ?? RunStatusCheckInCredits.Resolve(previous),
             CurrentBalance = balanceRead?.Verified == true ? balanceRead.Balance : null,
             CurrentBalanceSource = balanceRead?.Verified == true ? CreditsValueSource.Api : null,
             CurrentBalanceUpdatedAt = balanceRead?.Verified == true ? DateTimeOffset.Now : null,
@@ -5663,6 +5663,12 @@ internal static class Program
             });
             if (cachedGrowthView.CurrentBalance != "1,822.8" || cachedGrowthView.CurrentBalanceSource != "最近缓存")
                 throw new InvalidOperationException("余额接口缺失时必须回退到最近余额，并明确标记为缓存。");
+            var unknownActivityView = GrowthCenterDashboardView.From(completedStatus with
+            {
+                ActivityCreditsRecordedTotal = null
+            });
+            if (unknownActivityView.ActivityCreditsRecordedTotal != "尚未开始统计")
+                throw new InvalidOperationException("旧状态缺少活动累计时必须显示尚未开始统计，不能误报为零。");
             var legacyMislabelledApiView = GrowthCenterDashboardView.From(completedStatus with
             {
                 ExecutionChannel = "Api",
@@ -5672,8 +5678,9 @@ internal static class Program
                 TotalCredits = "500",
                 TotalCreditsSource = CreditsValueSource.Api
             });
-            if (legacyMislabelledApiView.CurrentBalance != "--")
-                throw new InvalidOperationException("旧版 API 的 total_credits 不得继续作为真实余额展示。");
+            if (legacyMislabelledApiView.CurrentBalance != "--" ||
+                legacyMislabelledApiView.CheckInCreditsTotal != "500")
+                throw new InvalidOperationException("旧版 API 的 total_credits 只能迁移为签到累计，不能继续作为真实余额展示。");
 
             var previousApiTotal = completedStatus with
             {
@@ -5876,13 +5883,13 @@ internal static class Program
             CurrentBalanceUpdatedAt = hasFreshBalance
                 ? status.CurrentBalanceUpdatedAt ?? status.UpdatedAt
                 : previous.CurrentBalanceUpdatedAt,
-            CheckInCreditsTotal = status.CheckInCreditsTotal ?? previous.CheckInCreditsTotal,
-            ActivityCreditsRecordedTotal = Math.Max(status.ActivityCreditsRecordedTotal,
+            CheckInCreditsTotal = status.CheckInCreditsTotal ?? RunStatusCheckInCredits.Resolve(previous),
+            ActivityCreditsRecordedTotal = MaxKnownActivityCredits(status.ActivityCreditsRecordedTotal,
                 previous.ActivityCreditsRecordedTotal),
             TotalCredits = status.TotalCredits ?? previous.TotalCredits,
             TotalCreditsSource = !string.IsNullOrWhiteSpace(status.TotalCredits)
                 ? status.TotalCreditsSource
-                : ToCachedTotalCreditsSource(previous.TotalCreditsSource),
+                : ToCachedCreditsSource(previous.TotalCreditsSource),
             TotalCreditsUpdatedAt = !string.IsNullOrWhiteSpace(status.TotalCredits)
                 ? status.TotalCreditsUpdatedAt ?? status.UpdatedAt
                 : previous.TotalCreditsUpdatedAt,
@@ -5900,19 +5907,25 @@ internal static class Program
         };
     }
 
-    private static CreditsValueSource? ToCachedTotalCreditsSource(CreditsValueSource? source) => source switch
-    {
-        CreditsValueSource.Api or CreditsValueSource.ApiWithGrowth => CreditsValueSource.CachedApi,
-        CreditsValueSource.Ocr => CreditsValueSource.CachedOcr,
-        _ => source
-    };
-
     private static CreditsValueSource? ToCachedCreditsSource(CreditsValueSource? source) => source switch
     {
         CreditsValueSource.Api or CreditsValueSource.ApiWithGrowth => CreditsValueSource.CachedApi,
         CreditsValueSource.Ocr => CreditsValueSource.CachedOcr,
         _ => source
     };
+
+    private static int? AccumulateActivityCredits(int? previous, GrowthCenterResult? growth) =>
+        growth is null ? previous : (previous ?? 0) + growth.CreditsGained;
+
+    private static int? MaxKnownActivityCredits(int? current, int? previous)
+    {
+        if (!current.HasValue) return previous;
+        if (!previous.HasValue) return current;
+        return Math.Max(current.Value, previous.Value);
+    }
+
+    private static string FormatActivityCreditsTotal(int? value) =>
+        value?.ToString(CultureInfo.InvariantCulture) ?? "尚未开始统计";
 
     internal static void SaveRunStatus(RunStatus status, string path)
     {

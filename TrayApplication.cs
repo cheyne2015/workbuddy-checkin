@@ -328,8 +328,7 @@ internal sealed class DashboardForm : Form
     private readonly Label _updatedValue = new();
     private readonly Label _nextRunValue = new();
     private readonly Label _detailValue = new();
-    private readonly Label _growthTotalValue = new();
-    private readonly Label _growthTotalSource = new();
+    private readonly Label _growthCurrentBalanceValue = new();
     private readonly Label _growthCheckInCreditsValue = new();
     private readonly Label _growthActivityTotalValue = new();
     private readonly Label _growthStreakValue = new();
@@ -417,9 +416,9 @@ internal sealed class DashboardForm : Form
         for (var i = 0; i < 3; i++) stats.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333f));
         stats.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         stats.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        stats.Controls.Add(BuildStatCard("当前余额", _growthTotalValue), 0, 0);
-        stats.Controls.Add(BuildStatCard("签到累计领取", _growthCheckInCreditsValue), 1, 0);
-        stats.Controls.Add(BuildStatCard("活动累计（本工具）", _growthActivityTotalValue), 2, 0);
+        stats.Controls.Add(BuildStatCard("当前余额", _growthCurrentBalanceValue), 0, 0);
+        stats.Controls.Add(BuildStatCard("签到累计（服务端）", _growthCheckInCreditsValue), 1, 0);
+        stats.Controls.Add(BuildStatCard("活动累计（本机记录）", _growthActivityTotalValue), 2, 0);
         stats.Controls.Add(BuildStatCard("连续领取", _growthStreakValue), 0, 1);
         stats.Controls.Add(BuildStatCard("本轮活动积分", _growthCreditsValue), 1, 1);
         stats.Controls.Add(BuildStatCard("当前能量", _growthEnergyValue), 2, 1);
@@ -698,8 +697,7 @@ internal sealed class DashboardForm : Form
         _updatedValue.Text = "更新时间：" + view.UpdatedAt;
         _detailValue.Text = view.Detail;
         var growthView = GrowthCenterDashboardView.From(status);
-        _growthTotalValue.Text = growthView.CurrentBalance;
-        _growthTotalSource.Text = growthView.CurrentBalanceSource;
+        _growthCurrentBalanceValue.Text = growthView.CurrentBalance;
         _growthCheckInCreditsValue.Text = growthView.CheckInCreditsTotal;
         _growthActivityTotalValue.Text = growthView.ActivityCreditsRecordedTotal;
         _growthStreakValue.Text = growthView.StreakDays;
@@ -760,7 +758,7 @@ internal sealed class DashboardForm : Form
         if (_tabs.TabPages.Count != 3 || _tabs.TabPages[0].Text != "概览" ||
             _tabs.TabPages[1].Text != "成长中心" || _tabs.TabPages[2].Text != "设置")
             throw new InvalidOperationException("守护面板必须包含概览、成长中心和设置页。");
-        if (_growthModuleValues.Count != 6 || string.IsNullOrWhiteSpace(_growthTotalValue.Text) ||
+        if (_growthModuleValues.Count != 6 || string.IsNullOrWhiteSpace(_growthCurrentBalanceValue.Text) ||
             string.IsNullOrWhiteSpace(_growthStreakValue.Text))
             throw new InvalidOperationException("成长中心页缺少总积分、连续领取天数或分模块状态。");
         if (!_retryButton.Text.Contains("重试领取", StringComparison.Ordinal) ||

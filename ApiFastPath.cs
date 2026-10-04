@@ -467,6 +467,9 @@ internal static class WorkBuddyApiFastPath
 
         using (document)
         {
+            if (!HasSuccessfulBusinessCode(document.RootElement))
+                return new BalanceReadResult(false, null, null, null,
+                    "余额接口业务状态不是成功。", response.StatusCode);
             if (!TryFind(document.RootElement, "Packages", out var packages) ||
                 packages.ValueKind != JsonValueKind.Array || packages.GetArrayLength() == 0)
                 return new BalanceReadResult(false, null, null, null, "余额接口缺少资源包数据。", response.StatusCode);
@@ -931,6 +934,16 @@ process.stdin.on('end',()=>{ try { const request=JSON.parse(utf8(Buffer.concat(c
                (message.Contains("已领", StringComparison.Ordinal) || message.Contains("已签", StringComparison.Ordinal));
     }
 
+    private static bool HasSuccessfulBusinessCode(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("code", out var code)) return false;
+        if (code.ValueKind == JsonValueKind.Number && code.TryGetInt64(out var number)) return number == 0;
+        if (code.ValueKind != JsonValueKind.String) return false;
+        var text = code.GetString()?.Trim();
+        return text is "0" || text?.Equals("OK", StringComparison.OrdinalIgnoreCase) == true ||
+               text?.Equals("SUCCESS", StringComparison.OrdinalIgnoreCase) == true;
+    }
+
     private static bool IsExplicitBusinessFailure(JsonElement root, string? message)
     {
         if (TryFind(root, "code", out var code))
@@ -1056,6 +1069,11 @@ internal static class WorkBuddyApiSelfTests
             new ApiHttpResult(200, "{\"code\":0,\"data\":{\"Packages\":[{\"CycleRemainCapacity\":\"未知\"}]}}"));
         if (malformedBalance.Verified || malformedBalance.Balance is not null)
             throw new InvalidOperationException("余额字段不明确时不得显示猜测数值或零。");
+        var failedBalance = WorkBuddyApiFastPath.ClassifyBalanceResponse(new ApiHttpResult(200,
+            "{\"code\":40001,\"message\":\"failed\",\"data\":{\"Packages\":[" +
+            "{\"CycleTotalCapacity\":500,\"CycleRemainCapacity\":500,\"CycleUsedCapacity\":0}]}}"));
+        if (failedBalance.Verified || failedBalance.Balance is not null)
+            throw new InvalidOperationException("余额接口业务码失败时不得采信资源包数字。");
         var unknownClaim = WorkBuddyApiFastPath.ClassifyClaimResponse(new ApiHttpResult(200, "{\"data\":{}}"));
         if (unknownClaim.Kind != ApiAttemptKind.Retry || !unknownClaim.ClaimMayHaveBeenSent)
             throw new InvalidOperationException("已发送领取但响应未知时不得盲目进入 OCR。");
@@ -1120,7 +1138,7 @@ internal static class WorkBuddyApiSelfTests
                 if (request.Content?.ReadAsStringAsync().GetAwaiter().GetResult() != "{}")
                     throw new InvalidOperationException("余额接口必须发送空 JSON 对象。");
                 return JsonResponse(HttpStatusCode.OK,
-                    "{\"data\":{\"Packages\":[{\"CycleTotalCapacity\":500,\"CycleRemainCapacity\":417.95,\"CycleUsedCapacity\":82.05}]}}" );
+                    "{\"code\":0,\"data\":{\"Packages\":[{\"CycleTotalCapacity\":500,\"CycleRemainCapacity\":417.95,\"CycleUsedCapacity\":82.05}]}}" );
             }
         ]);
         var liveShapeBalance = WorkBuddyApiFastPath.ReadBalance(session, new Config(), balanceHandler);

@@ -21,7 +21,7 @@ internal sealed record RunStatus
     public CreditsValueSource? CurrentBalanceSource { get; init; }
     public DateTimeOffset? CurrentBalanceUpdatedAt { get; init; }
     public string? CheckInCreditsTotal { get; init; }
-    public int ActivityCreditsRecordedTotal { get; init; }
+    public int? ActivityCreditsRecordedTotal { get; init; }
     // Legacy fields retained so existing run-status.json files remain readable.
     public string? TotalCredits { get; init; }
     public CreditsValueSource? TotalCreditsSource { get; init; }
@@ -66,6 +66,19 @@ internal static class RunStatusBalance
         if (status.ExecutionChannel is "Ocr" or "OcrFallback" or null)
             return status.AfterBalance ?? status.BeforeBalance;
         return null;
+    }
+}
+
+internal static class RunStatusCheckInCredits
+{
+    internal static string? Resolve(RunStatus? status)
+    {
+        if (status is null) return null;
+        if (!string.IsNullOrWhiteSpace(status.CheckInCreditsTotal)) return status.CheckInCreditsTotal;
+        return status.TotalCreditsSource is (CreditsValueSource.Api or CreditsValueSource.ApiWithGrowth or
+            CreditsValueSource.CachedApi) && !string.IsNullOrWhiteSpace(status.TotalCredits)
+            ? status.TotalCredits
+            : null;
     }
 }
 
@@ -188,8 +201,8 @@ internal sealed record GrowthCenterDashboardView(
         return new GrowthCenterDashboardView(
             balance,
             source,
-            FormatCredits(status.CheckInCreditsTotal),
-            status.ActivityCreditsRecordedTotal.ToString(CultureInfo.InvariantCulture),
+            FormatCredits(RunStatusCheckInCredits.Resolve(status)),
+            status.ActivityCreditsRecordedTotal?.ToString(CultureInfo.InvariantCulture) ?? "尚未开始统计",
             $"+{status.GrowthCreditsGained}",
             streak.HasValue ? $"{streak.Value} 天" : "--",
             status.GrowthEnergy?.ToString(CultureInfo.InvariantCulture) ?? "--",
@@ -206,7 +219,7 @@ internal sealed record GrowthCenterDashboardView(
     }
 
     private static GrowthCenterDashboardView Empty(string summary) =>
-        new("--", "尚未读取", "--", "0", "+0", "--", "--", "--", summary,
+        new("--", "尚未读取", "--", "尚未开始统计", "+0", "--", "--", "--", summary,
             GrowthModuleCatalog.Visible.Select(module => new GrowthModuleView(module.Key, module.Title, "暂无记录")).ToArray(), false);
 
     private static string FormatCredits(string? value)
