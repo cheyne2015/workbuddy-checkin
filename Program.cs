@@ -56,6 +56,7 @@ internal static class Program
         if (command == "--route-discovery-test") return RouteDiscoverySelfTests.RunPublic();
         if (command == "--update-test") return AutomaticUpdateSelfTests.RunPublic();
         if (command == "--api-status-test") return RunApiStatusTest();
+        if (command == "--api-balance-test") return RunApiBalanceTest();
         if (command == "--ui-smoke-test") return TrayApplication.RunSmokeTest(args.Skip(1).FirstOrDefault());
         if (command == "--startup-status") return RunStartupStatusProbe();
         if (command == "--set-startup") return RunSetStartup(args.Skip(1).FirstOrDefault());
@@ -723,7 +724,7 @@ internal static class Program
         bool isManualTest = mode == ClaimRunMode.ManualTest;
         int maxAttempts = GetAttemptLimit(config, mode);
         var previousStatus = LoadRunStatus();
-        var lastKnownBalance = previousStatus?.TotalCredits ?? previousStatus?.AfterBalance ?? previousStatus?.BeforeBalance;
+        var lastKnownBalance = RunStatusBalance.Resolve(previousStatus);
         RecordRunStatus(new RunStatus
         {
             UpdatedAt = DateTimeOffset.Now,
@@ -929,6 +930,23 @@ internal static class Program
         return false;
     }
 
+    private static BalanceReadResult ReadApiBalanceSafely(WorkBuddyApiSession session, Config config)
+    {
+        try
+        {
+            var result = WorkBuddyApiFastPath.ReadBalance(session, config);
+            Log(result.Verified
+                ? $"余额接口读取成功：当前余额={result.Balance}，总额={result.Total}，已用={result.Used}。"
+                : "余额接口读取失败：" + result.Message);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Log($"余额接口处理异常（{ex.GetType().Name}）；保留最近一次明确余额。");
+            return new BalanceReadResult(false, null, null, null, "余额接口处理异常。");
+        }
+    }
+
     private static int CompleteApiSuccess(Config config, ClaimRunMode mode, WorkBuddyApiSession session, ApiAttemptResult result,
         int attempt, int maxAttempts, string? lastKnownBalance, WaitHandle? handoffRequest)
     {
@@ -981,29 +999,30 @@ internal static class Program
             SaveState(persistedState);
         }
         var message = result.Message + " 未启动 WorkBuddy 图形界面。";
-        var totalCredits = AddKnownCredits(result.TotalCredits, growth?.CreditsGained ?? 0) ?? lastKnownBalance;
-        var hasApiTotal = !string.IsNullOrWhiteSpace(result.TotalCredits);
-        CreditsValueSource? totalCreditsSource = hasApiTotal
-            ? growth?.CreditsGained > 0 ? CreditsValueSource.ApiWithGrowth : CreditsValueSource.Api
-            : null;
+        var previous = LoadRunStatus();
+        var balanceRead = ReadApiBalanceSafely(session, config);
+        var currentBalance = balanceRead.Verified ? balanceRead.Balance : lastKnownBalance;
+        var activityCreditsTotal = (previous?.ActivityCreditsRecordedTotal ?? 0) + (growth?.CreditsGained ?? 0);
         RecordRunStatus(new RunStatus
         {
             UpdatedAt = DateTimeOffset.Now,
             Mode = isManualTest ? "Manual" : "Automatic",
             Outcome = outcome,
             Message = message,
-            AfterBalance = totalCredits,
+            AfterBalance = currentBalance,
             AttemptsPerformed = attempt,
             MaxAttempts = maxAttempts,
             ExecutionChannel = "Api",
             ApiResult = result.Kind == ApiAttemptKind.Claimed ? "Claimed" : "Already",
             CreditGained = result.Credit,
             StreakDays = result.StreakDays,
-            TotalCredits = hasApiTotal ? totalCredits : null,
-            TotalCreditsSource = totalCreditsSource,
-            TotalCreditsUpdatedAt = hasApiTotal ? DateTimeOffset.Now : null,
+            CurrentBalance = balanceRead.Verified ? balanceRead.Balance : null,
+            CurrentBalanceSource = balanceRead.Verified ? CreditsValueSource.Api : null,
+            CurrentBalanceUpdatedAt = balanceRead.Verified ? DateTimeOffset.Now : null,
+            CheckInCreditsTotal = result.CheckInCreditsTotal,
+            ActivityCreditsRecordedTotal = activityCreditsTotal,
             EndpointHost = result.EndpointHost,
-            BalanceFresh = !string.IsNullOrWhiteSpace(result.TotalCredits),
+            BalanceFresh = balanceRead.Verified,
             GrowthMessage = growth?.Report,
             GrowthUpdatedAt = growth is null ? null : DateTimeOffset.Now,
             GrowthCreditsGained = growth?.CreditsGained ?? 0,
@@ -1017,11 +1036,13 @@ internal static class Program
         var reward = string.IsNullOrWhiteSpace(result.Credit) ? "" : $"\n本次：+{result.Credit} 积分";
         var streak = result.StreakDays.HasValue ? $"\n连签：{result.StreakDays} 天" : "";
         var growthText = growth is null || growth.Idle ? "" : "\n成长中心：" + growth.Report;
-        var totalSourceNote = hasApiTotal
-            ? growth?.CreditsGained > 0 ? "接口余额 + 本轮奖励" : "接口实时"
-            : !string.IsNullOrWhiteSpace(lastKnownBalance) ? "最近缓存" : "尚未读取";
+        var balanceSourceNote = balanceRead.Verified ? "余额接口实时" :
+            !string.IsNullOrWhiteSpace(lastKnownBalance) ? "最近缓存" : "尚未读取";
+        var checkInTotal = result.CheckInCreditsTotal ?? previous?.CheckInCreditsTotal ?? "未读取到";
         Notify(isManualTest ? "WorkBuddy 手动测试" : "WorkBuddy 自动领取",
-            $"{result.Message}{reward}{streak}\n总积分：{totalCredits ?? "未读取到"}（{totalSourceNote}）\n尝试：{attempt}/{maxAttempts}{growthText}",
+            $"{result.Message}{reward}{streak}\n当前余额：{currentBalance ?? "未读取到"}（{balanceSourceNote}）" +
+            $"\n签到累计领取：{checkInTotal} 积分\n活动积分：本轮 +{growth?.CreditsGained ?? 0}，本工具累计 {activityCreditsTotal}" +
+            $"\n尝试：{attempt}/{maxAttempts}{growthText}",
             growth?.NeedsAttention == true ? ToolTipIcon.Warning : ToolTipIcon.Info);
         Log("接口快速通道完成: " + result.Message);
         return growth?.NeedsAttention == true ? 1 : 0;
@@ -1033,6 +1054,7 @@ internal static class Program
         var previous = LoadRunStatus();
         var stateLoad = LoadState();
         GrowthCenterResult result;
+        BalanceReadResult? balanceRead = null;
         ApiAttemptResult? daily = null;
         if (!loaded.IsReady)
         {
@@ -1133,14 +1155,16 @@ internal static class Program
             stateLoad.State!.LastGrowthPollAt = DateTimeOffset.Now;
             SaveState(stateLoad.State);
         }
-        var pollTotalCredits = AddKnownCredits(daily?.TotalCredits, result.CreditsGained);
-        var hasPollTotal = !string.IsNullOrWhiteSpace(daily?.TotalCredits);
+        if (loaded.IsReady)
+            balanceRead = ReadApiBalanceSafely(loaded.Session!, config);
+        var activityCreditsTotal = (previous?.ActivityCreditsRecordedTotal ?? 0) + result.CreditsGained;
         RecordRunStatus((previous ?? new RunStatus()) with
         {
             UpdatedAt = DateTimeOffset.Now,
             GrowthMessage = result.Report,
             GrowthUpdatedAt = DateTimeOffset.Now,
             GrowthCreditsGained = result.CreditsGained,
+            ActivityCreditsRecordedTotal = activityCreditsTotal,
             GrowthEnergy = result.Energy,
             GrowthStreakDays = result.StreakDays,
             GrowthNeedsAttention = result.NeedsAttention,
@@ -1148,11 +1172,12 @@ internal static class Program
                 ? previous?.GrowthModules
                 : new Dictionary<string, string>(result.Modules, StringComparer.Ordinal),
             StreakDays = daily?.StreakDays ?? previous?.StreakDays,
-            TotalCredits = hasPollTotal ? pollTotalCredits : null,
-            TotalCreditsSource = hasPollTotal
-                ? result.CreditsGained > 0 ? CreditsValueSource.ApiWithGrowth : CreditsValueSource.Api
-                : null,
-            TotalCreditsUpdatedAt = hasPollTotal ? DateTimeOffset.Now : null,
+            CheckInCreditsTotal = daily?.CheckInCreditsTotal ?? previous?.CheckInCreditsTotal,
+            CurrentBalance = balanceRead?.Verified == true ? balanceRead.Balance : null,
+            CurrentBalanceSource = balanceRead?.Verified == true ? CreditsValueSource.Api : null,
+            CurrentBalanceUpdatedAt = balanceRead?.Verified == true ? DateTimeOffset.Now : null,
+            AfterBalance = balanceRead?.Verified == true ? balanceRead.Balance : previous?.AfterBalance,
+            BalanceFresh = balanceRead?.Verified == true,
             EndpointHost = loaded.Session?.Endpoint.Host ?? previous?.EndpointHost,
             PendingEndpointHost = loaded.PendingHost ?? previous?.PendingEndpointHost,
             FallbackReason = loaded.IsReady ? previous?.FallbackReason : loaded.FallbackReason
@@ -1328,9 +1353,9 @@ internal static class Program
                 Message = result,
                 BeforeBalance = FormatNotificationBalance(notificationBeforeBalance),
                 AfterBalance = confirmedBalance,
-                TotalCredits = confirmedBalance,
-                TotalCreditsSource = confirmedBalance is null ? null : CreditsValueSource.Ocr,
-                TotalCreditsUpdatedAt = confirmedBalance is null ? null : DateTimeOffset.Now,
+                CurrentBalance = confirmedBalance,
+                CurrentBalanceSource = confirmedBalance is null ? null : CreditsValueSource.Ocr,
+                CurrentBalanceUpdatedAt = confirmedBalance is null ? null : DateTimeOffset.Now,
                 AttemptsPerformed = attemptsPerformed,
                 MaxAttempts = displayedMaxAttempts,
                 ExecutionChannel = executionChannel,
@@ -1457,6 +1482,48 @@ internal static class Program
         {
             Log("接口只读状态测试失败: " + ex.GetType().Name + " - " + ex.Message);
             Notify("WorkBuddy 接口只读测试", "只读状态查询失败；未调用领取接口。", ToolTipIcon.Error);
+            return 1;
+        }
+    }
+
+    private static int RunApiBalanceTest()
+    {
+        try
+        {
+            var config = LoadConfig();
+            var loaded = WorkBuddyApiFastPath.LoadSession(config);
+            if (!loaded.IsReady)
+            {
+                Log("接口只读余额测试未执行: " + loaded.Message);
+                return 1;
+            }
+            var result = WorkBuddyApiFastPath.ReadBalance(loaded.Session!, config);
+            if (result.Verified)
+            {
+                var now = DateTimeOffset.Now;
+                var previous = LoadRunStatus();
+                RecordRunStatus((previous ?? new RunStatus
+                {
+                    UpdatedAt = now,
+                    Outcome = "None",
+                    Message = "已完成只读余额刷新。"
+                }) with
+                {
+                    CurrentBalance = result.Balance,
+                    CurrentBalanceSource = CreditsValueSource.Api,
+                    CurrentBalanceUpdatedAt = now,
+                    AfterBalance = result.Balance,
+                    BalanceFresh = true
+                });
+            }
+            Log(result.Verified
+                ? $"接口只读余额测试成功：当前余额={result.Balance}，总额={result.Total}，已用={result.Used}。"
+                : "接口只读余额测试失败：" + result.Message);
+            return result.Verified ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Log("接口只读余额测试失败: " + ex.GetType().Name + " - " + ex.Message);
             return 1;
         }
     }
@@ -5561,9 +5628,11 @@ internal static class Program
 
             var growthCenterView = GrowthCenterDashboardView.From(completedStatus with
             {
-                TotalCredits = "2372.85",
-                TotalCreditsSource = CreditsValueSource.Api,
-                TotalCreditsUpdatedAt = new DateTimeOffset(2026, 10, 2, 4, 0, 1, TimeSpan.FromHours(8)),
+                CurrentBalance = "3216.25",
+                CurrentBalanceSource = CreditsValueSource.Api,
+                CurrentBalanceUpdatedAt = new DateTimeOffset(2026, 10, 2, 4, 0, 1, TimeSpan.FromHours(8)),
+                CheckInCreditsTotal = "500",
+                ActivityCreditsRecordedTotal = 178,
                 StreakDays = 7,
                 GrowthEnergy = 18,
                 GrowthCreditsGained = 20,
@@ -5574,32 +5643,43 @@ internal static class Program
                     ["tasks"] = "任务无可领取项"
                 }
             });
-            if (growthCenterView.TotalCredits != "2,372.85" ||
-                !growthCenterView.TotalCreditsSource.StartsWith("接口实时", StringComparison.Ordinal) ||
+            if (growthCenterView.CurrentBalance != "3,216.25" ||
+                !growthCenterView.CurrentBalanceSource.StartsWith("余额接口实时", StringComparison.Ordinal) ||
+                growthCenterView.CheckInCreditsTotal != "500" ||
+                growthCenterView.ActivityCreditsRecordedTotal != "178" ||
+                growthCenterView.ActivityCreditsThisRun != "+20" ||
                 growthCenterView.StreakDays != "7 天" || growthCenterView.Energy != "18" ||
                 growthCenterView.Modules.Count != 6 ||
                 growthCenterView.Modules[0].Detail != "领旅行礼物 +20 积分" ||
                 growthCenterView.Modules[1].Detail != "任务无可领取项")
-                throw new InvalidOperationException("成长中心页必须分项展示实时总积分、连续领取天数、能量和模块结果。");
-            if (AddKnownCredits("2372.85", 20) != "2392.85" || AddKnownCredits(null, 20) is not null)
-                throw new InvalidOperationException("成长中心实发积分必须在有明确接口总积分时计入总额，无基数时不得猜测。");
-
+                throw new InvalidOperationException("成长中心页必须分项展示真实余额、签到累计、活动积分、连续领取天数、能量和模块结果。");
             var cachedGrowthView = GrowthCenterDashboardView.From(completedStatus with
             {
-                TotalCredits = null,
-                TotalCreditsSource = null,
-                TotalCreditsUpdatedAt = null,
+                CurrentBalance = null,
+                CurrentBalanceSource = CreditsValueSource.Cached,
+                CurrentBalanceUpdatedAt = null,
                 AfterBalance = "1822.8",
                 BalanceFresh = false
             });
-            if (cachedGrowthView.TotalCredits != "1,822.8" || cachedGrowthView.TotalCreditsSource != "最近缓存")
-                throw new InvalidOperationException("接口总积分缺失时必须回退到最近余额，并明确标记为缓存。");
+            if (cachedGrowthView.CurrentBalance != "1,822.8" || cachedGrowthView.CurrentBalanceSource != "最近缓存")
+                throw new InvalidOperationException("余额接口缺失时必须回退到最近余额，并明确标记为缓存。");
+            var legacyMislabelledApiView = GrowthCenterDashboardView.From(completedStatus with
+            {
+                ExecutionChannel = "Api",
+                CurrentBalance = null,
+                CurrentBalanceSource = null,
+                AfterBalance = "500",
+                TotalCredits = "500",
+                TotalCreditsSource = CreditsValueSource.Api
+            });
+            if (legacyMislabelledApiView.CurrentBalance != "--")
+                throw new InvalidOperationException("旧版 API 的 total_credits 不得继续作为真实余额展示。");
 
             var previousApiTotal = completedStatus with
             {
-                TotalCredits = "2372.85",
-                TotalCreditsSource = CreditsValueSource.Api,
-                TotalCreditsUpdatedAt = new DateTimeOffset(2026, 10, 2, 4, 0, 1, TimeSpan.FromHours(8))
+                CurrentBalance = "3216.25",
+                CurrentBalanceSource = CreditsValueSource.Api,
+                CurrentBalanceUpdatedAt = new DateTimeOffset(2026, 10, 2, 4, 0, 1, TimeSpan.FromHours(8))
             };
             var preserved = PreserveDashboardInsights(new RunStatus
             {
@@ -5607,8 +5687,8 @@ internal static class Program
                 Outcome = "Running"
             }, previousApiTotal);
             var preservedView = GrowthCenterDashboardView.From(preserved);
-            if (!preservedView.TotalCreditsSource.StartsWith("最近接口记录", StringComparison.Ordinal))
-                throw new InvalidOperationException("旧接口积分跨执行状态保留时，必须降级为最近接口记录，不能继续标为实时。");
+            if (!preservedView.CurrentBalanceSource.StartsWith("最近余额接口记录", StringComparison.Ordinal))
+                throw new InvalidOperationException("余额跨执行状态保留时，必须降级为最近接口记录，不能继续标为实时。");
         }
         finally
         {
@@ -5785,15 +5865,25 @@ internal static class Program
     private static RunStatus PreserveDashboardInsights(RunStatus status, RunStatus? previous)
     {
         if (previous is null) return status;
-        var hasFreshTotal = !string.IsNullOrWhiteSpace(status.TotalCredits);
+        var hasFreshBalance = !string.IsNullOrWhiteSpace(status.CurrentBalance);
         return status with
         {
             StreakDays = status.StreakDays ?? previous.StreakDays,
+            CurrentBalance = status.CurrentBalance ?? previous.CurrentBalance,
+            CurrentBalanceSource = hasFreshBalance
+                ? status.CurrentBalanceSource
+                : ToCachedCreditsSource(previous.CurrentBalanceSource),
+            CurrentBalanceUpdatedAt = hasFreshBalance
+                ? status.CurrentBalanceUpdatedAt ?? status.UpdatedAt
+                : previous.CurrentBalanceUpdatedAt,
+            CheckInCreditsTotal = status.CheckInCreditsTotal ?? previous.CheckInCreditsTotal,
+            ActivityCreditsRecordedTotal = Math.Max(status.ActivityCreditsRecordedTotal,
+                previous.ActivityCreditsRecordedTotal),
             TotalCredits = status.TotalCredits ?? previous.TotalCredits,
-            TotalCreditsSource = hasFreshTotal
+            TotalCreditsSource = !string.IsNullOrWhiteSpace(status.TotalCredits)
                 ? status.TotalCreditsSource
                 : ToCachedTotalCreditsSource(previous.TotalCreditsSource),
-            TotalCreditsUpdatedAt = hasFreshTotal
+            TotalCreditsUpdatedAt = !string.IsNullOrWhiteSpace(status.TotalCredits)
                 ? status.TotalCreditsUpdatedAt ?? status.UpdatedAt
                 : previous.TotalCreditsUpdatedAt,
             GrowthMessage = status.GrowthMessage ?? previous.GrowthMessage,
@@ -5817,14 +5907,12 @@ internal static class Program
         _ => source
     };
 
-    private static string? AddKnownCredits(string? totalCredits, int creditsGained)
+    private static CreditsValueSource? ToCachedCreditsSource(CreditsValueSource? source) => source switch
     {
-        if (string.IsNullOrWhiteSpace(totalCredits)) return null;
-        if (!decimal.TryParse(totalCredits.Replace(",", ""), NumberStyles.Number,
-                CultureInfo.InvariantCulture, out var parsed))
-            return totalCredits;
-        return (parsed + creditsGained).ToString("0.##", CultureInfo.InvariantCulture);
-    }
+        CreditsValueSource.Api or CreditsValueSource.ApiWithGrowth => CreditsValueSource.CachedApi,
+        CreditsValueSource.Ocr => CreditsValueSource.CachedOcr,
+        _ => source
+    };
 
     internal static void SaveRunStatus(RunStatus status, string path)
     {

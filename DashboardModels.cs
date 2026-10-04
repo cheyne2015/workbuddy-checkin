@@ -17,6 +17,12 @@ internal sealed record RunStatus
     public string? ApiResult { get; init; }
     public string? CreditGained { get; init; }
     public int? StreakDays { get; init; }
+    public string? CurrentBalance { get; init; }
+    public CreditsValueSource? CurrentBalanceSource { get; init; }
+    public DateTimeOffset? CurrentBalanceUpdatedAt { get; init; }
+    public string? CheckInCreditsTotal { get; init; }
+    public int ActivityCreditsRecordedTotal { get; init; }
+    // Legacy fields retained so existing run-status.json files remain readable.
     public string? TotalCredits { get; init; }
     public CreditsValueSource? TotalCreditsSource { get; init; }
     public DateTimeOffset? TotalCreditsUpdatedAt { get; init; }
@@ -49,6 +55,20 @@ internal enum CreditsValueSource
     Cached
 }
 
+internal static class RunStatusBalance
+{
+    internal static string? Resolve(RunStatus? status)
+    {
+        if (status is null) return null;
+        if (!string.IsNullOrWhiteSpace(status.CurrentBalance)) return status.CurrentBalance;
+        if (status.TotalCreditsSource is (CreditsValueSource.Ocr or CreditsValueSource.CachedOcr) &&
+            !string.IsNullOrWhiteSpace(status.TotalCredits)) return status.TotalCredits;
+        if (status.ExecutionChannel is "Ocr" or "OcrFallback" or null)
+            return status.AfterBalance ?? status.BeforeBalance;
+        return null;
+    }
+}
+
 internal sealed record GrowthModuleDefinition(string Key, string Title);
 
 internal static class GrowthModuleCatalog
@@ -79,7 +99,7 @@ internal sealed record DashboardStatusView(string Title, string Balance, string 
         if (status is null)
             return new DashboardStatusView("暂无领取记录", "--", "守护程序正在等待首次执行。", "--");
 
-        var balance = status.AfterBalance ?? status.BeforeBalance ?? "未读取到";
+        var balance = RunStatusBalance.Resolve(status) ?? "未读取到";
         var title = status.Outcome switch
         {
             "Claimed" => "领取成功",
@@ -124,11 +144,13 @@ internal sealed record DashboardStatusView(string Title, string Balance, string 
 internal sealed record GrowthModuleView(string Key, string Title, string Detail);
 
 internal sealed record GrowthCenterDashboardView(
-    string TotalCredits,
-    string TotalCreditsSource,
+    string CurrentBalance,
+    string CurrentBalanceSource,
+    string CheckInCreditsTotal,
+    string ActivityCreditsRecordedTotal,
+    string ActivityCreditsThisRun,
     string StreakDays,
     string Energy,
-    string CreditsGained,
     string UpdatedAt,
     string Summary,
     IReadOnlyList<GrowthModuleView> Modules,
@@ -139,23 +161,23 @@ internal sealed record GrowthCenterDashboardView(
         if (status is null)
             return Empty("等待首次执行");
 
-        var rawTotal = status.TotalCredits ?? status.AfterBalance ?? status.BeforeBalance;
-        var total = FormatCredits(rawTotal);
-        var source = status.TotalCreditsSource switch
+        var rawBalance = RunStatusBalance.Resolve(status);
+        var balance = FormatCredits(rawBalance);
+        var source = status.CurrentBalanceSource switch
         {
-            CreditsValueSource.Api => "接口实时",
-            CreditsValueSource.ApiWithGrowth => "接口 + 本轮奖励",
+            CreditsValueSource.Api => "余额接口实时",
+            CreditsValueSource.ApiWithGrowth => "余额接口实时",
             CreditsValueSource.Ocr => "OCR 读取",
-            CreditsValueSource.CachedApi => "最近接口记录",
+            CreditsValueSource.CachedApi => "最近余额接口记录",
             CreditsValueSource.CachedOcr => "最近 OCR 记录",
             CreditsValueSource.Cached => "最近缓存",
-            _ when !string.IsNullOrWhiteSpace(status.TotalCredits) => "已记录",
-            _ when !string.IsNullOrWhiteSpace(rawTotal) && status.BalanceFresh => "OCR 读取",
-            _ when !string.IsNullOrWhiteSpace(rawTotal) => "最近缓存",
+            _ when !string.IsNullOrWhiteSpace(status.CurrentBalance) => "已记录",
+            _ when !string.IsNullOrWhiteSpace(rawBalance) && status.BalanceFresh => "OCR 读取",
+            _ when !string.IsNullOrWhiteSpace(rawBalance) => "最近缓存",
             _ => "尚未读取"
         };
-        if (status.TotalCreditsUpdatedAt.HasValue)
-            source += $"\n{status.TotalCreditsUpdatedAt.Value.LocalDateTime:MM-dd HH:mm}";
+        if (status.CurrentBalanceUpdatedAt.HasValue)
+            source += $"\n{status.CurrentBalanceUpdatedAt.Value.LocalDateTime:MM-dd HH:mm}";
         var modules = GrowthModuleCatalog.Visible.Select(module => new GrowthModuleView(
             module.Key,
             module.Title,
@@ -164,11 +186,13 @@ internal sealed record GrowthCenterDashboardView(
                 : "暂无记录")).ToArray();
         var streak = status.StreakDays ?? status.GrowthStreakDays;
         return new GrowthCenterDashboardView(
-            total,
+            balance,
             source,
+            FormatCredits(status.CheckInCreditsTotal),
+            status.ActivityCreditsRecordedTotal.ToString(CultureInfo.InvariantCulture),
+            $"+{status.GrowthCreditsGained}",
             streak.HasValue ? $"{streak.Value} 天" : "--",
             status.GrowthEnergy?.ToString(CultureInfo.InvariantCulture) ?? "--",
-            $"+{status.GrowthCreditsGained}",
             status.GrowthUpdatedAt?.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss") ?? "--",
             !status.GrowthUpdatedAt.HasValue
                 ? "暂无成长中心执行记录"
@@ -182,7 +206,7 @@ internal sealed record GrowthCenterDashboardView(
     }
 
     private static GrowthCenterDashboardView Empty(string summary) =>
-        new("--", "尚未读取", "--", "--", "+0", "--", summary,
+        new("--", "尚未读取", "--", "0", "+0", "--", "--", "--", summary,
             GrowthModuleCatalog.Visible.Select(module => new GrowthModuleView(module.Key, module.Title, "暂无记录")).ToArray(), false);
 
     private static string FormatCredits(string? value)

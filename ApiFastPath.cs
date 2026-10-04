@@ -26,7 +26,7 @@ internal sealed record ApiAttemptResult(
     string Message,
     string? Credit = null,
     int? StreakDays = null,
-    string? TotalCredits = null,
+    string? CheckInCreditsTotal = null,
     int? HttpStatus = null,
     TimeSpan? RetryAfter = null,
     string? EndpointHost = null,
@@ -34,6 +34,14 @@ internal sealed record ApiAttemptResult(
     bool ClaimMayHaveBeenSent = false);
 
 internal sealed record ApiReadOnlyProbeResult(bool Verified, string Message, int? HttpStatus = null);
+
+internal sealed record BalanceReadResult(
+    bool Verified,
+    string? Balance,
+    string? Total,
+    string? Used,
+    string Message,
+    int? HttpStatus = null);
 
 internal sealed class WorkBuddyApiSession
 {
@@ -67,6 +75,7 @@ internal static class WorkBuddyApiFastPath
     internal const string DefaultEndpoint = "https://copilot.tencent.com";
     internal const string StatusPath = "/v2/billing/meter/checkin-activity-status";
     internal const string ClaimPath = "/v2/billing/meter/daily-checkin";
+    internal const string BalancePath = "/billing/meter/get-user-resource-summary";
     internal const string UpstreamPinnedCommit = "cb2bf1f02db8900922dc0f06090cdb7334d45ff5";
     private const string UpstreamHeadApi = "https://api.github.com/repos/88lin/workbuddy-auto-signin/commits/HEAD";
     private const int MaximumAuthFileBytes = 1_048_576;
@@ -196,6 +205,18 @@ internal static class WorkBuddyApiFastPath
         return claimDecision with { EndpointHost = session.Endpoint.Host };
     }
 
+    internal static BalanceReadResult ReadBalance(
+        WorkBuddyApiSession session,
+        Config config,
+        HttpMessageHandler? handler = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var client = CreateClient(session, config, handler);
+        var response = Send(client, BuildApiUri(session.Endpoint, BalancePath), config.ApiTimeoutSeconds,
+            cancellationToken, sendEmptyJsonObject: true);
+        return ClassifyBalanceResponse(response);
+    }
+
     internal static ApiAttemptResult QueryStatusOnly(WorkBuddyApiSession session, Config config,
         HttpMessageHandler? handler = null, CancellationToken cancellationToken = default)
         => QueryStatusOnlyWithPath(session, config, ApiRouteCatalog.Get(ApiRouteKeys.DailyStatus, config),
@@ -252,14 +273,18 @@ internal static class WorkBuddyApiFastPath
         return client;
     }
 
-    private static ApiHttpResult Send(HttpClient client, Uri uri, int timeoutSeconds, CancellationToken cancellationToken = default)
+    private static ApiHttpResult Send(HttpClient client, Uri uri, int timeoutSeconds,
+        CancellationToken cancellationToken = default, bool sendEmptyJsonObject = false)
     {
         var started = Stopwatch.StartNew();
         using var request = new HttpRequestMessage(HttpMethod.Post, uri)
         {
-            Content = new ByteArrayContent([])
+            Content = sendEmptyJsonObject
+                ? new StringContent("{}", Encoding.UTF8, "application/json")
+                : new ByteArrayContent([])
         };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        if (!sendEmptyJsonObject)
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 5, 60)));
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellationToken);
         try
@@ -363,7 +388,7 @@ internal static class WorkBuddyApiFastPath
                 var total = FindNumberText(root, "total_credits");
                 return checkedIn
                     ? new ApiAttemptResult(ApiAttemptKind.AlreadyClaimed, "接口确认今日已领取。",
-                        StreakDays: streak, TotalCredits: total, HttpStatus: response.StatusCode)
+                        StreakDays: streak, CheckInCreditsTotal: total, HttpStatus: response.StatusCode)
                     : new ApiAttemptResult(ApiAttemptKind.NeedsOcr, "接口确认今日尚未领取。",
                         HttpStatus: response.StatusCode, FallbackReason: "STATUS_UNCLAIMED");
             }
@@ -411,11 +436,11 @@ internal static class WorkBuddyApiFastPath
             if (response.StatusCode is >= 200 and < 300 && credit is not null)
                 return new ApiAttemptResult(ApiAttemptKind.Claimed, $"接口领取成功，本次 +{credit} 积分。",
                     Credit: credit, StreakDays: FindInt(root, "streak_days"),
-                    TotalCredits: FindNumberText(root, "total_credits"), HttpStatus: response.StatusCode,
+                    CheckInCreditsTotal: FindNumberText(root, "total_credits"), HttpStatus: response.StatusCode,
                     ClaimMayHaveBeenSent: true);
             if (IsAlreadyClaimed(root))
                 return new ApiAttemptResult(ApiAttemptKind.AlreadyClaimed, "服务端确认今日已领取。",
-                    StreakDays: FindInt(root, "streak_days"), TotalCredits: FindNumberText(root, "total_credits"),
+                    StreakDays: FindInt(root, "streak_days"), CheckInCreditsTotal: FindNumberText(root, "total_credits"),
                     HttpStatus: response.StatusCode, ClaimMayHaveBeenSent: true);
             var safeMessage = FindSafeMessage(root);
             if (IsExplicitBusinessFailure(root, safeMessage))
@@ -427,6 +452,53 @@ internal static class WorkBuddyApiFastPath
             HttpStatus: response.StatusCode, FallbackReason: "领取响应结构变化", ClaimMayHaveBeenSent: true);
     }
 
+    internal static BalanceReadResult ClassifyBalanceResponse(ApiHttpResult response)
+    {
+        if (response.Cancelled)
+            return new BalanceReadResult(false, null, null, null, "余额查询已取消。", response.StatusCode);
+        if (response.TimedOut || response.NetworkFailed)
+            return new BalanceReadResult(false, null, null, null,
+                response.TimedOut ? "余额接口超时。" : "余额接口网络失败。", response.StatusCode);
+        if (response.StatusCode is not (>= 200 and < 300))
+            return new BalanceReadResult(false, null, null, null,
+                $"余额接口 HTTP {response.StatusCode?.ToString() ?? "未知"}。", response.StatusCode);
+        if (!TryParseJson(response.Body, out var document))
+            return new BalanceReadResult(false, null, null, null, "余额接口返回的不是有效 JSON。", response.StatusCode);
+
+        using (document)
+        {
+            if (!TryFind(document.RootElement, "Packages", out var packages) ||
+                packages.ValueKind != JsonValueKind.Array || packages.GetArrayLength() == 0)
+                return new BalanceReadResult(false, null, null, null, "余额接口缺少资源包数据。", response.StatusCode);
+
+            decimal total = 0;
+            decimal balance = 0;
+            decimal used = 0;
+            var count = 0;
+            foreach (var package in packages.EnumerateArray())
+            {
+                if (package.ValueKind != JsonValueKind.Object ||
+                    !TryReadCapacity(package, "CycleRemainCapacity", out var packageBalance) ||
+                    !TryReadCapacity(package, "CycleTotalCapacity", out var packageTotal) ||
+                    !TryReadCapacity(package, "CycleUsedCapacity", out var packageUsed))
+                    return new BalanceReadResult(false, null, null, null,
+                        "余额接口资源包字段不完整。", response.StatusCode);
+                if (packageBalance < 0 || packageTotal < 0 || packageUsed < 0)
+                    return new BalanceReadResult(false, null, null, null,
+                        "余额接口资源包包含负数。", response.StatusCode);
+                balance += packageBalance;
+                total += packageTotal;
+                used += packageUsed;
+                count++;
+            }
+
+            if (count == 0)
+                return new BalanceReadResult(false, null, null, null, "余额接口没有可汇总的资源包。", response.StatusCode);
+            return new BalanceReadResult(true, FormatDecimal(balance), FormatDecimal(total), FormatDecimal(used),
+                "已读取真实积分余额。", response.StatusCode);
+        }
+    }
+
     private static ApiAttemptResult EnrichClaimedFromStatus(ApiAttemptResult claimed, ApiHttpResult status)
     {
         if (status.StatusCode is not (>= 200 and < 300) || !TryParseJson(status.Body, out var document)) return claimed;
@@ -434,7 +506,7 @@ internal static class WorkBuddyApiFastPath
             return claimed with
             {
                 StreakDays = FindInt(document.RootElement, "streak_days") ?? claimed.StreakDays,
-                TotalCredits = FindNumberText(document.RootElement, "total_credits") ?? claimed.TotalCredits
+                CheckInCreditsTotal = FindNumberText(document.RootElement, "total_credits") ?? claimed.CheckInCreditsTotal
             };
     }
 
@@ -819,6 +891,19 @@ process.stdin.on('end',()=>{ try { const request=JSON.parse(utf8(Buffer.concat(c
         return null;
     }
 
+    private static bool TryReadCapacity(JsonElement element, string name, out decimal value)
+    {
+        value = 0;
+        if (!element.TryGetProperty(name, out var found)) return false;
+        if (found.ValueKind == JsonValueKind.Number) return found.TryGetDecimal(out value);
+        return found.ValueKind == JsonValueKind.String &&
+               decimal.TryParse(found.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static string FormatDecimal(decimal value) =>
+        decimal.Round(value, 2, MidpointRounding.AwayFromZero)
+            .ToString("0.##", CultureInfo.InvariantCulture);
+
     private static bool TryFind(JsonElement element, string name, out JsonElement value, int depth = 0)
     {
         if (element.ValueKind == JsonValueKind.Object)
@@ -958,8 +1043,19 @@ internal static class WorkBuddyApiSelfTests
             throw new InvalidOperationException("active=false 必须只触发一次 OCR 保底。");
         var claimed = WorkBuddyApiFastPath.ClassifyClaimResponse(
             new ApiHttpResult(200, "{\"data\":{\"credit\":100,\"total_credits\":2372.85}}"));
-        if (claimed.Kind != ApiAttemptKind.Claimed || claimed.Credit != "100" || claimed.TotalCredits != "2372.85")
+        if (claimed.Kind != ApiAttemptKind.Claimed || claimed.Credit != "100" || claimed.CheckInCreditsTotal != "2372.85")
             throw new InvalidOperationException("领取接口必须以 credit 字段确认成功。");
+        var balance = WorkBuddyApiFastPath.ClassifyBalanceResponse(new ApiHttpResult(200,
+            "{\"code\":0,\"data\":{\"Packages\":[" +
+            "{\"PackageCode\":\"base\",\"CycleTotalCapacity\":500,\"CycleRemainCapacity\":500,\"CycleUsedCapacity\":0}," +
+            "{\"PackageCode\":\"activity\",\"CycleTotalCapacity\":3179,\"CycleRemainCapacity\":2716.25000111,\"CycleUsedCapacity\":462.74999889}]}}"));
+        if (!balance.Verified || balance.Balance != "3216.25" || balance.Total != "3679" ||
+            balance.Used != "462.75")
+            throw new InvalidOperationException("余额接口必须按资源包汇总真实剩余、总额和已用积分。");
+        var malformedBalance = WorkBuddyApiFastPath.ClassifyBalanceResponse(
+            new ApiHttpResult(200, "{\"code\":0,\"data\":{\"Packages\":[{\"CycleRemainCapacity\":\"未知\"}]}}"));
+        if (malformedBalance.Verified || malformedBalance.Balance is not null)
+            throw new InvalidOperationException("余额字段不明确时不得显示猜测数值或零。");
         var unknownClaim = WorkBuddyApiFastPath.ClassifyClaimResponse(new ApiHttpResult(200, "{\"data\":{}}"));
         if (unknownClaim.Kind != ApiAttemptKind.Retry || !unknownClaim.ClaimMayHaveBeenSent)
             throw new InvalidOperationException("已发送领取但响应未知时不得盲目进入 OCR。");
@@ -1018,6 +1114,19 @@ internal static class WorkBuddyApiSelfTests
             AccessToken = "fixture.token",
             UserId = "fixture-user"
         };
+        var balanceHandler = new SequenceHandler([
+            request =>
+            {
+                if (request.Content?.ReadAsStringAsync().GetAwaiter().GetResult() != "{}")
+                    throw new InvalidOperationException("余额接口必须发送空 JSON 对象。");
+                return JsonResponse(HttpStatusCode.OK,
+                    "{\"data\":{\"Packages\":[{\"CycleTotalCapacity\":500,\"CycleRemainCapacity\":417.95,\"CycleUsedCapacity\":82.05}]}}" );
+            }
+        ]);
+        var liveShapeBalance = WorkBuddyApiFastPath.ReadBalance(session, new Config(), balanceHandler);
+        if (!liveShapeBalance.Verified || liveShapeBalance.Balance != "417.95" ||
+            !balanceHandler.Paths.SequenceEqual([WorkBuddyApiFastPath.BalancePath]))
+            throw new InvalidOperationException("余额读取必须使用官方只读路径并返回明确余额。");
         var alreadyHandler = new SequenceHandler([
             _ => JsonResponse(HttpStatusCode.OK, "{\"active\":true,\"today_checked_in\":true}")
         ]);

@@ -424,6 +424,12 @@ internal static class WorkBuddyGrowthCenter
                 {
                     var prizeNode = Find(drawn.Body, "prize_name") ?? Find(drawn.Body, "prize");
                     var prize = prizeNode?.ToString() ?? "未知";
+                    var credit = Integer(drawn.Body, "credit") ?? Integer(drawn.Body, "credit_granted") ?? 0;
+                    if (credit > 0)
+                    {
+                        _credits += credit;
+                        prize += $" · +{credit} 积分";
+                    }
                     if (Bool(drawn.Body, "need_address") || Bool(drawn.Body, "require_address"))
                         prize += "（实物奖，需到成长中心填写收件信息）";
                     _parts.Add("开盲盒获得：" + prize);
@@ -836,7 +842,7 @@ internal static class GrowthCenterSelfTests
             Json(HttpStatusCode.OK, "{\"data\":{\"starter_status\":\"available\",\"advanced_status\":\"locked\",\"legendary_status\":\"claimed\"}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"credit_granted\":50,\"energy_granted\":2,\"cards_granted\":1,\"chances_granted\":1}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"balance\":2}}"),
-            Json(HttpStatusCode.OK, "{\"data\":{\"prize_name\":\"积分券\"}}"),
+            Json(HttpStatusCode.OK, "{\"data\":{\"prize_name\":\"积分券\",\"credit\":30}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"affordable\":2,\"max_open_count\":1}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"name\":\"绿色 Buddy\"}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"balance\":3}}"),
@@ -864,7 +870,7 @@ internal static class GrowthCenterSelfTests
             "/v2/activity/growth/energy",
             "/v2/activity/growth/streak"
         ];
-        if (result.NeedsAttention || result.CreditsGained != 78 || result.Energy != 3 || result.StreakDays != 7 ||
+        if (result.NeedsAttention || result.CreditsGained != 108 || result.Energy != 3 || result.StreakDays != 7 ||
             !handler.Paths.SequenceEqual(expected) ||
             !result.Report.Contains("领旅行礼物 +20", StringComparison.Ordinal) ||
             !result.Report.Contains("派 Buddy", StringComparison.Ordinal) ||

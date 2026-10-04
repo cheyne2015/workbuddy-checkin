@@ -78,9 +78,11 @@ internal sealed class TrayDaemonContext : ApplicationContext
             ExecutionChannel = "Api",
             CreditGained = "100",
             StreakDays = 4,
-            TotalCredits = "2372.85",
-            TotalCreditsSource = CreditsValueSource.Api,
-            TotalCreditsUpdatedAt = new DateTimeOffset(2026, 10, 3, 0, 0, 2, TimeSpan.FromHours(8)),
+            CurrentBalance = "3216.25",
+            CurrentBalanceSource = CreditsValueSource.Api,
+            CurrentBalanceUpdatedAt = new DateTimeOffset(2026, 10, 3, 0, 0, 2, TimeSpan.FromHours(8)),
+            CheckInCreditsTotal = "500",
+            ActivityCreditsRecordedTotal = 178,
             GrowthMessage = "旅行礼物已领取；任务奖励无可领取项；补登无需处理；连登奖励等待下一档；今日抽奖已完成；Buddy 盲盒额度已用完",
             GrowthUpdatedAt = new DateTimeOffset(2026, 10, 3, 0, 0, 1, TimeSpan.FromHours(8)),
             GrowthCreditsGained = 20,
@@ -328,6 +330,8 @@ internal sealed class DashboardForm : Form
     private readonly Label _detailValue = new();
     private readonly Label _growthTotalValue = new();
     private readonly Label _growthTotalSource = new();
+    private readonly Label _growthCheckInCreditsValue = new();
+    private readonly Label _growthActivityTotalValue = new();
     private readonly Label _growthStreakValue = new();
     private readonly Label _growthCreditsValue = new();
     private readonly Label _growthEnergyValue = new();
@@ -398,7 +402,7 @@ internal sealed class DashboardForm : Form
             AutoScroll = true
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 196));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -409,12 +413,16 @@ internal sealed class DashboardForm : Form
             Dock = DockStyle.Fill,
             Font = new Font(Font.FontFamily, 15, FontStyle.Bold)
         };
-        var stats = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1 };
-        for (var i = 0; i < 4; i++) stats.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
-        stats.Controls.Add(BuildStatCard("总积分", _growthTotalValue, _growthTotalSource), 0, 0);
-        stats.Controls.Add(BuildStatCard("连续领取", _growthStreakValue), 1, 0);
-        stats.Controls.Add(BuildStatCard("本轮积分", _growthCreditsValue), 2, 0);
-        stats.Controls.Add(BuildStatCard("当前能量", _growthEnergyValue), 3, 0);
+        var stats = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2 };
+        for (var i = 0; i < 3; i++) stats.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333f));
+        stats.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        stats.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        stats.Controls.Add(BuildStatCard("当前余额", _growthTotalValue), 0, 0);
+        stats.Controls.Add(BuildStatCard("签到累计领取", _growthCheckInCreditsValue), 1, 0);
+        stats.Controls.Add(BuildStatCard("活动累计（本工具）", _growthActivityTotalValue), 2, 0);
+        stats.Controls.Add(BuildStatCard("连续领取", _growthStreakValue), 0, 1);
+        stats.Controls.Add(BuildStatCard("本轮活动积分", _growthCreditsValue), 1, 1);
+        stats.Controls.Add(BuildStatCard("当前能量", _growthEnergyValue), 2, 1);
 
         _growthUpdatedValue.Dock = DockStyle.Fill;
         _growthUpdatedValue.TextAlign = ContentAlignment.MiddleLeft;
@@ -475,24 +483,37 @@ internal sealed class DashboardForm : Form
     private Panel BuildStatCard(string title, Label value, Label? caption = null)
     {
         var card = new Panel { Dock = DockStyle.Fill, Margin = new Padding(4), Padding = new Padding(10), Tag = "card" };
-        var titleLabel = new Label { Text = title, Dock = DockStyle.Top, Height = 22, Tag = "card" };
+        var stack = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = caption is null ? 2 : 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            Tag = "card"
+        };
+        stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        stack.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        stack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        if (caption is not null) stack.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        var titleLabel = new Label { Text = title, Dock = DockStyle.Fill, Tag = "card" };
         value.Text = "--";
         value.Dock = DockStyle.Fill;
         value.Font = new Font("Segoe UI Variable Display", 17, FontStyle.Bold);
         value.TextAlign = ContentAlignment.MiddleLeft;
         value.Tag = "card";
-        card.Controls.Add(value);
-        card.Controls.Add(titleLabel);
+        stack.Controls.Add(titleLabel, 0, 0);
+        stack.Controls.Add(value, 0, 1);
         if (caption is not null)
         {
             caption.Text = "尚未读取";
-            caption.Dock = DockStyle.Bottom;
-            caption.Height = 34;
+            caption.Dock = DockStyle.Fill;
             caption.Font = new Font(Font.FontFamily, 8.5f);
             caption.TextAlign = ContentAlignment.BottomLeft;
             caption.Tag = "card";
-            card.Controls.Add(caption);
+            stack.Controls.Add(caption, 0, 2);
         }
+        card.Controls.Add(stack);
         return card;
     }
 
@@ -677,12 +698,15 @@ internal sealed class DashboardForm : Form
         _updatedValue.Text = "更新时间：" + view.UpdatedAt;
         _detailValue.Text = view.Detail;
         var growthView = GrowthCenterDashboardView.From(status);
-        _growthTotalValue.Text = growthView.TotalCredits;
-        _growthTotalSource.Text = growthView.TotalCreditsSource;
+        _growthTotalValue.Text = growthView.CurrentBalance;
+        _growthTotalSource.Text = growthView.CurrentBalanceSource;
+        _growthCheckInCreditsValue.Text = growthView.CheckInCreditsTotal;
+        _growthActivityTotalValue.Text = growthView.ActivityCreditsRecordedTotal;
         _growthStreakValue.Text = growthView.StreakDays;
-        _growthCreditsValue.Text = growthView.CreditsGained;
+        _growthCreditsValue.Text = growthView.ActivityCreditsThisRun;
         _growthEnergyValue.Text = growthView.Energy;
-        _growthUpdatedValue.Text = "最近更新：" + growthView.UpdatedAt;
+        _growthUpdatedValue.Text = "余额来源：" + growthView.CurrentBalanceSource.Replace('\n', ' ') +
+                                   " · 成长中心最近更新：" + growthView.UpdatedAt;
         _growthSummaryValue.Text = growthView.Summary;
         _growthSummaryValue.ForeColor = growthView.NeedsAttention
             ? Color.FromArgb(232, 93, 88)
