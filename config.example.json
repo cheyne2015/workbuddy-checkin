@@ -11,6 +11,8 @@
   "ApiTimeoutSeconds": 15,
   "ApiRefreshOnUnauthorized": true,
   "EnableGrowthCenter": true,
+  "EnableAutomaticMakeup": false,
+  "EnableAutomaticConsumables": false,
   "EnableAutomaticRouteDiscovery": true,
   "RouteDiscoveryHours": 24,
   "ApiRouteManifestPath": "",

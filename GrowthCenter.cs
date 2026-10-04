@@ -34,10 +34,13 @@ internal static class WorkBuddyGrowthCenter
             cancellationRequested ?? (() => false));
         context.RunModule(context.RunTravel, GrowthModuleCatalog.Travel, "旅行");
         context.RunModule(context.RunTasks, GrowthModuleCatalog.Tasks, "任务");
-        context.RunModule(context.RunMakeup, GrowthModuleCatalog.Makeup, "补登");
+        context.RunModule(config.EnableAutomaticMakeup ? context.RunMakeup : context.SkipAutomaticMakeup,
+            GrowthModuleCatalog.Makeup, "补登");
         context.RunModule(context.RunRedeem, GrowthModuleCatalog.Redeem, "连登兑换");
-        context.RunModule(context.RunLottery, GrowthModuleCatalog.Lottery, "盲盒");
-        context.RunModule(context.RunBuddyBoxes, GrowthModuleCatalog.Buddy, "Buddy 盲盒");
+        context.RunModule(config.EnableAutomaticConsumables ? context.RunLottery : context.SkipAutomaticConsumables,
+            GrowthModuleCatalog.Lottery, "盲盒");
+        context.RunModule(config.EnableAutomaticConsumables ? context.RunBuddyBoxes : context.SkipAutomaticConsumables,
+            GrowthModuleCatalog.Buddy, "Buddy 盲盒");
         context.RunModule(context.LoadSummary, GrowthModuleCatalog.Summary, "状态汇总");
         return context.Complete();
     }
@@ -350,6 +353,12 @@ internal static class WorkBuddyGrowthCenter
                 ModuleException("补登", ex);
             }
         }
+
+        internal void SkipAutomaticMakeup() =>
+            _parts.Add("自动补登已关闭，不会消耗补登卡");
+
+        internal void SkipAutomaticConsumables() =>
+            _parts.Add("自动使用道具已关闭，不会消耗抽奖机会或能量");
 
         internal void RunRedeem()
         {
@@ -837,7 +846,7 @@ internal static class GrowthCenterSelfTests
             Json(HttpStatusCode.OK, "{\"data\":{\"results\":[{\"task_code\":\"new1\",\"status\":\"ok\"}]}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"credit\":8,\"energy\":2}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"launch_date\":\"2026-06-17\",\"makeup_cards\":{\"balance\":2},\"streak\":{\"days\":6,\"makeup_dates\":[]}}}"),
-            Json(HttpStatusCode.OK, "{\"data\":{\"today\":{\"date\":\"2026-10-02\"},\"cells\":[{\"date\":\"2026-10-01\",\"score\":0}]}}"),
+            Json(HttpStatusCode.OK, "{\"data\":{\"today\":{\"date\":\"2026-10-03\"},\"cells\":[{\"date\":\"2026-10-01\",\"score\":0},{\"date\":\"2026-10-02\",\"score\":0}]}}"),
             Json(HttpStatusCode.OK, "{\"code\":0,\"data\":{\"makeup_cards\":{\"balance\":1}}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"starter_status\":\"available\",\"advanced_status\":\"locked\",\"legendary_status\":\"claimed\"}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"credit_granted\":50,\"energy_granted\":2,\"cards_granted\":1,\"chances_granted\":1}}"),
@@ -848,7 +857,11 @@ internal static class GrowthCenterSelfTests
             Json(HttpStatusCode.OK, "{\"data\":{\"balance\":3}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"streak\":{\"days\":7}}}")
         ]);
-        var result = WorkBuddyGrowthCenter.Execute(Session(), new Config(), handler, _ => false);
+        var result = WorkBuddyGrowthCenter.Execute(Session(), new Config
+        {
+            EnableAutomaticMakeup = true,
+            EnableAutomaticConsumables = true
+        }, handler, _ => false);
         string[] expected =
         [
             "/v2/activity/growth/buddy/travel/status",
@@ -875,7 +888,9 @@ internal static class GrowthCenterSelfTests
             !result.Report.Contains("领旅行礼物 +20", StringComparison.Ordinal) ||
             !result.Report.Contains("派 Buddy", StringComparison.Ordinal) ||
             !result.Report.Contains("领取任务", StringComparison.Ordinal) ||
-            !result.Report.Contains("补登 2026-10-01", StringComparison.Ordinal) ||
+            !result.Report.Contains("补登 2026-10-02", StringComparison.Ordinal) ||
+            !result.Report.Contains("另有 1 天可补", StringComparison.Ordinal) ||
+            handler.Paths.Count(path => path.EndsWith("/makeup-cards/use", StringComparison.Ordinal)) != 1 ||
             !result.Report.Contains("连登兑换", StringComparison.Ordinal) ||
             !result.Report.Contains("开盲盒获得", StringComparison.Ordinal) ||
             !result.Report.Contains("开 Buddy 盲盒", StringComparison.Ordinal) ||
@@ -895,6 +910,21 @@ internal static class GrowthCenterSelfTests
             !handler.Bodies[drawIndex].Contains("\"client_token\":\"u-", StringComparison.Ordinal))
             throw new InvalidOperationException("成长中心写请求必须沿用上游的批量接单、tier 和防重放 token 契约。");
 
+        var safeDefaults = new SequenceHandler([
+            Json(HttpStatusCode.OK, "{\"data\":{\"state\":\"idle\",\"daily_limit_reached\":true}}"),
+            Json(HttpStatusCode.OK, "{\"data\":{\"tasks\":[]}}"),
+            Json(HttpStatusCode.OK, "{\"data\":{\"starter_status\":\"claimed\",\"advanced_status\":\"locked\",\"legendary_status\":\"locked\"}}"),
+            Json(HttpStatusCode.OK, "{\"data\":{\"balance\":9}}"),
+            Json(HttpStatusCode.OK, "{\"data\":{\"streak\":{\"days\":5}}}")
+        ]);
+        var safeResult = WorkBuddyGrowthCenter.Execute(Session(), new Config(), safeDefaults, _ => false);
+        if (safeDefaults.Paths.Any(path => path.EndsWith("/makeup-cards/use", StringComparison.Ordinal) ||
+                                               path.EndsWith("/lottery/draw", StringComparison.Ordinal) ||
+                                               path.EndsWith("/buddy/open", StringComparison.Ordinal)) ||
+            !safeResult.Report.Contains("自动补登已关闭", StringComparison.Ordinal) ||
+            !safeResult.Report.Contains("自动使用道具已关闭", StringComparison.Ordinal))
+            throw new InvalidOperationException("默认配置不得消耗补登卡、抽奖机会或能量道具。");
+
         var claimFailure = new SequenceHandler([
             Json(HttpStatusCode.OK, "{\"data\":{\"state\":\"arrived\",\"record_id\":\"r2\"}}"),
             Json(HttpStatusCode.ServiceUnavailable, "{\"msg\":\"temporary\"}"),
@@ -905,7 +935,11 @@ internal static class GrowthCenterSelfTests
             Json(HttpStatusCode.OK, "{\"data\":{\"affordable\":0}}"),
             Json(HttpStatusCode.OK, "{\"data\":{\"balance\":1}}")
         ]);
-        var failedClaim = WorkBuddyGrowthCenter.Execute(Session(), new Config(), claimFailure, _ => false);
+        var failedClaim = WorkBuddyGrowthCenter.Execute(Session(), new Config
+        {
+            EnableAutomaticMakeup = true,
+            EnableAutomaticConsumables = true
+        }, claimFailure, _ => false);
         if (!failedClaim.NeedsAttention ||
             claimFailure.Paths.Count(path => path.EndsWith("/buddy/travel/claim", StringComparison.Ordinal)) != 1 ||
             claimFailure.Paths.Any(path => path.EndsWith("/buddy/travel/config", StringComparison.Ordinal) ||

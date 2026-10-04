@@ -5027,6 +5027,7 @@ internal static class Program
             throw new InvalidOperationException("变更后的写接口不能仅凭静态发现自动激活，必须随已审查 Release 更新。");
         if (defaultConfig.MaxAttempts != 5 || defaultConfig.ManualMaxAttempts != 1 ||
             defaultConfig.RetryIntervalSeconds != 60 || !defaultConfig.EnableGrowthCenter ||
+            defaultConfig.EnableAutomaticMakeup || defaultConfig.EnableAutomaticConsumables ||
             defaultConfig.GrowthPollHours != 4 || defaultConfig.GrowthRunBudgetSeconds != 180 ||
             defaultConfig.GrowthRequestTimeoutSeconds != 30 || !defaultConfig.EnableAutomaticRouteDiscovery ||
             defaultConfig.RouteDiscoveryHours != 24 || !defaultConfig.EnableAutomaticUpdates ||
@@ -5092,6 +5093,8 @@ internal static class Program
                 MaxAttempts = 4,
                 ManualMaxAttempts = 2,
                 EnableGrowthCenter = false,
+                EnableAutomaticMakeup = true,
+                EnableAutomaticConsumables = true,
                 EnableAutomaticRouteDiscovery = false,
                 RouteDiscoveryHours = 48,
                 EnableAutomaticUpdates = false,
@@ -5106,6 +5109,7 @@ internal static class Program
             var reloadedConfig = LoadConfig(configTestPath, createFromExample: false);
             if (reloadedConfig.ClaimTime != "01:25" || reloadedConfig.MaxAttempts != 4 ||
                 reloadedConfig.ManualMaxAttempts != 2 || reloadedConfig.EnableGrowthCenter ||
+                !reloadedConfig.EnableAutomaticMakeup || !reloadedConfig.EnableAutomaticConsumables ||
                 reloadedConfig.EnableAutomaticRouteDiscovery || reloadedConfig.RouteDiscoveryHours != 48 ||
                 reloadedConfig.EnableAutomaticUpdates || reloadedConfig.UpdateCheckHours != 12 ||
                 reloadedConfig.GrowthPollHours != 6 || reloadedConfig.GrowthRunBudgetSeconds != 210 ||
@@ -6182,6 +6186,8 @@ internal sealed class Config
     public int ApiTimeoutSeconds { get; set; } = 15;
     public bool ApiRefreshOnUnauthorized { get; set; } = true;
     public bool EnableGrowthCenter { get; set; } = true;
+    public bool EnableAutomaticMakeup { get; set; }
+    public bool EnableAutomaticConsumables { get; set; }
     public bool EnableAutomaticRouteDiscovery { get; set; } = true;
     public int RouteDiscoveryHours { get; set; } = 24;
     public string ApiRouteManifestPath { get; set; } = "";

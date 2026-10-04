@@ -349,6 +349,8 @@ internal sealed class DashboardForm : Form
     private readonly NumericUpDown _cardWait = new();
     private readonly CheckBox _apiFastPath = new();
     private readonly CheckBox _growthCenter = new();
+    private readonly CheckBox _automaticMakeup = new();
+    private readonly CheckBox _automaticConsumables = new();
     private readonly CheckBox _routeDiscovery = new();
     private readonly CheckBox _automaticUpdates = new();
     private readonly Label _saveMessage = new();
@@ -595,13 +597,13 @@ internal sealed class DashboardForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 13,
+            RowCount = 15,
             AutoScroll = true
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86));
-        for (var i = 0; i < 11; i++) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        for (var i = 0; i < 13; i++) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -618,6 +620,10 @@ internal sealed class DashboardForm : Form
         _apiFastPath.Dock = DockStyle.Fill;
         _growthCenter.Text = "成长中心全套（每 4 小时）";
         _growthCenter.Dock = DockStyle.Fill;
+        _automaticMakeup.Text = "自动补登（会消耗补登卡）";
+        _automaticMakeup.Dock = DockStyle.Fill;
+        _automaticConsumables.Text = "自动使用活动道具（抽奖机会、能量）";
+        _automaticConsumables.Dock = DockStyle.Fill;
         _routeDiscovery.Text = "自动发现并只读验证接口路由";
         _routeDiscovery.Dock = DockStyle.Fill;
         _automaticUpdates.Text = "自动检查、验证并安装 GitHub Release";
@@ -632,8 +638,10 @@ internal sealed class DashboardForm : Form
         AddSettingRow(layout, 6, "领取界面等待", _cardWait, new Label { Text = "秒", TextAlign = ContentAlignment.MiddleCenter });
         AddSettingRow(layout, 7, "接口快速通道", _apiFastPath, new Label { Text = "", TextAlign = ContentAlignment.MiddleCenter });
         AddSettingRow(layout, 8, "成长中心", _growthCenter, new Label { Text = "", TextAlign = ContentAlignment.MiddleCenter });
-        AddSettingRow(layout, 9, "接口路由更新", _routeDiscovery, new Label { Text = "", TextAlign = ContentAlignment.MiddleCenter });
-        AddSettingRow(layout, 10, "程序自动更新", _automaticUpdates, new Label { Text = "", TextAlign = ContentAlignment.MiddleCenter });
+        AddSettingRow(layout, 9, "补登卡", _automaticMakeup, new Label { Text = "默认关闭", TextAlign = ContentAlignment.MiddleCenter });
+        AddSettingRow(layout, 10, "活动道具", _automaticConsumables, new Label { Text = "默认关闭", TextAlign = ContentAlignment.MiddleCenter });
+        AddSettingRow(layout, 11, "接口路由更新", _routeDiscovery, new Label { Text = "", TextAlign = ContentAlignment.MiddleCenter });
+        AddSettingRow(layout, 12, "程序自动更新", _automaticUpdates, new Label { Text = "", TextAlign = ContentAlignment.MiddleCenter });
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
         var save = new Button { Text = "保存并立即应用", AutoSize = true, Height = 36 };
@@ -642,12 +650,12 @@ internal sealed class DashboardForm : Form
         advanced.Click += (_, _) => OpenAdvancedConfig();
         actions.Controls.Add(save);
         actions.Controls.Add(advanced);
-        layout.Controls.Add(actions, 0, 11);
+        layout.Controls.Add(actions, 0, 13);
         layout.SetColumnSpan(actions, 3);
         _saveMessage.Dock = DockStyle.Fill;
         _saveMessage.AutoSize = false;
         _saveMessage.Padding = new Padding(0, 10, 0, 0);
-        layout.Controls.Add(_saveMessage, 0, 12);
+        layout.Controls.Add(_saveMessage, 0, 14);
         layout.SetColumnSpan(_saveMessage, 3);
         page.Controls.Add(layout);
         return page;
@@ -763,7 +771,9 @@ internal sealed class DashboardForm : Form
             throw new InvalidOperationException("成长中心页缺少总积分、连续领取天数或分模块状态。");
         if (!_retryButton.Text.Contains("重试领取", StringComparison.Ordinal) ||
             _automaticAttempts.Minimum != 1 || _manualAttempts.Minimum != 1 ||
-            !_growthCenter.Text.Contains("成长中心", StringComparison.Ordinal))
+            !_growthCenter.Text.Contains("成长中心", StringComparison.Ordinal) ||
+            !_automaticMakeup.Text.Contains("补登卡", StringComparison.Ordinal) ||
+            !_automaticConsumables.Text.Contains("道具", StringComparison.Ordinal))
             throw new InvalidOperationException("守护面板缺少可用的重试领取或次数配置控件。");
         if (!_routeDiscovery.Text.Contains("接口路由", StringComparison.Ordinal) ||
             !_automaticUpdates.Text.Contains("GitHub Release", StringComparison.Ordinal))
@@ -792,6 +802,8 @@ internal sealed class DashboardForm : Form
             _cardWait.Value = Math.Clamp(config.CardReadyTimeoutSeconds, (int)_cardWait.Minimum, (int)_cardWait.Maximum);
             _apiFastPath.Checked = config.UseApiFastPath;
             _growthCenter.Checked = config.EnableGrowthCenter;
+            _automaticMakeup.Checked = config.EnableAutomaticMakeup;
+            _automaticConsumables.Checked = config.EnableAutomaticConsumables;
             _routeDiscovery.Checked = config.EnableAutomaticRouteDiscovery;
             _automaticUpdates.Checked = config.EnableAutomaticUpdates;
         }
@@ -815,6 +827,8 @@ internal sealed class DashboardForm : Form
             config.CardReadyTimeoutSeconds = Decimal.ToInt32(_cardWait.Value);
             config.UseApiFastPath = _apiFastPath.Checked;
             config.EnableGrowthCenter = _growthCenter.Checked;
+            config.EnableAutomaticMakeup = _automaticMakeup.Checked;
+            config.EnableAutomaticConsumables = _automaticConsumables.Checked;
             config.EnableAutomaticRouteDiscovery = _routeDiscovery.Checked;
             config.EnableAutomaticUpdates = _automaticUpdates.Checked;
             Program.SaveConfig(config);
