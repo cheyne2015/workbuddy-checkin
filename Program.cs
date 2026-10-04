@@ -71,7 +71,12 @@ internal static class Program
         _mutex = new Mutex(true, SingletonName, out bool firstInstance);
         if (!firstInstance)
         {
-            if (command == "--show") TrayApplication.TrySignalExistingDashboard();
+            if (command == "--show" && !TrayApplication.SignalExistingDashboardWithRetry())
+            {
+                MessageBox.Show("守护进程正在运行，但面板唤醒通道尚未就绪。请稍后再双击一次；若仍失败，请从托盘图标左键打开。",
+                    "WorkBuddy 自动领取守护", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return 1;
+            }
             return 0;
         }
 
@@ -5021,6 +5026,22 @@ internal static class Program
         {
             if (!TrayApplication.TrySignalExistingDashboard(showSignalName) || !showSignal.WaitOne(1000))
                 throw new InvalidOperationException("双击 EXE 必须能向现有守护发送打开面板信号。");
+        }
+        var delayedShowSignalName = TrayApplication.DashboardShowEventName + ".SelfTest." + Guid.NewGuid().ToString("N");
+        using (var delayedReady = new ManualResetEventSlim(false))
+        using (var delayedReceived = new ManualResetEventSlim(false))
+        {
+            var delayedReceiver = Task.Run(() =>
+            {
+                Thread.Sleep(150);
+                using var delayedSignal = new EventWaitHandle(false, EventResetMode.AutoReset, delayedShowSignalName);
+                delayedReady.Set();
+                if (delayedSignal.WaitOne(2000)) delayedReceived.Set();
+            });
+            if (!TrayApplication.SignalExistingDashboardWithRetry(delayedShowSignalName, attempts: 20, delayMilliseconds: 25) ||
+                !delayedReady.Wait(1000) || !delayedReceived.Wait(1000))
+                throw new InvalidOperationException("守护启动竞态期间必须等待面板唤醒事件就绪。");
+            delayedReceiver.GetAwaiter().GetResult();
         }
         if (IsVerifiedRouteDiscoveryStatus(new ApiAttemptResult(ApiAttemptKind.NeedsOcr, "network", FallbackReason: "网络失败")) ||
             IsVerifiedRouteDiscoveryStatus(new ApiAttemptResult(ApiAttemptKind.NeedsOcr, "forbidden", HttpStatus: 403, FallbackReason: "HTTP 403")) ||

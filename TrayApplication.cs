@@ -20,6 +20,17 @@ internal static class TrayApplication
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    internal static bool SignalExistingDashboardWithRetry(string eventName = DashboardShowEventName,
+        int attempts = 20, int delayMilliseconds = 100)
+    {
+        for (var attempt = 1; attempt <= attempts; attempt++)
+        {
+            if (TrySignalExistingDashboard(eventName)) return true;
+            if (attempt < attempts) Thread.Sleep(delayMilliseconds);
+        }
+        return false;
+    }
+
     internal static int RunDaemon(Config config, bool showDashboardOnStart = false)
     {
         ApplicationConfiguration.Initialize();
@@ -32,7 +43,8 @@ internal static class TrayApplication
     internal static int RunSmokeTest(string? screenshotPath)
     {
         ApplicationConfiguration.Initialize();
-        using var context = new TrayDaemonContext(new Config(), smokeTest: true, screenshotPath);
+        using var context = new TrayDaemonContext(new Config(), smokeTest: true, screenshotPath,
+            showDashboardEventName: DashboardShowEventName + ".SmokeTest." + Guid.NewGuid().ToString("N"));
         Application.Run(context);
         return context.ExitCode;
     }
@@ -56,7 +68,7 @@ internal sealed class TrayDaemonContext : ApplicationContext
     internal int ExitCode { get; private set; }
 
     internal TrayDaemonContext(Config initialConfig, bool smokeTest, string? screenshotPath,
-        bool showDashboardOnStart = false)
+        bool showDashboardOnStart = false, string? showDashboardEventName = null)
     {
         _icon = CreateTrayIcon();
         var menu = new ContextMenuStrip();
@@ -123,7 +135,7 @@ internal sealed class TrayDaemonContext : ApplicationContext
             () => _configChanged.Set(), statusLoader, smokeTest ? () => new Config() : null);
         _ = _dashboard.Handle;
         _showDashboardEvent = new EventWaitHandle(false, EventResetMode.AutoReset,
-            TrayApplication.DashboardShowEventName);
+            showDashboardEventName ?? TrayApplication.DashboardShowEventName);
         _showDashboardRegistration = ThreadPool.RegisterWaitForSingleObject(_showDashboardEvent,
             static (state, _) => ((TrayDaemonContext)state!).RequestShowDashboard(), this,
             Timeout.InfiniteTimeSpan, executeOnlyOnce: false);
