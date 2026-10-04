@@ -48,7 +48,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        var command = args.FirstOrDefault()?.ToLowerInvariant() ?? "--daemon";
+        var command = args.FirstOrDefault()?.ToLowerInvariant() ?? "--show";
         if (command == "--daemon-ready-probe") return RunDaemonReadyProbe(args);
         if (command == "--apply-update") return AutomaticUpdater.ApplyUpdatePlan(args.Skip(1).FirstOrDefault());
         if (command == "--self-test") return RunSelfTest();
@@ -68,9 +68,12 @@ internal static class Program
             return RunBalanceLoadingRefreshVerification(args.Skip(1).FirstOrDefault());
         if (command is "--run-now" or "--manual-test") return RunManualTest();
         if (IsInteractiveNonClaimTest(command)) return RunInteractiveNonClaimTest(command);
-
         _mutex = new Mutex(true, SingletonName, out bool firstInstance);
-        if (!firstInstance) return 0;
+        if (!firstInstance)
+        {
+            if (command == "--show") TrayApplication.TrySignalExistingDashboard();
+            return 0;
+        }
 
         try
         {
@@ -98,6 +101,7 @@ internal static class Program
                 "--test-notification" => TestNotification(config),
                 "--probe-checkin-entry" => ProbeCheckInEntry(config),
                 "--daemon" => TrayApplication.RunDaemon(config),
+                "--show" => TrayApplication.RunDaemon(config, showDashboardOnStart: true),
                 _ => 2
             };
         }
@@ -5010,6 +5014,14 @@ internal static class Program
             throw new InvalidOperationException("签到入口失败结果必须如实区分未识别与已点击后未出现立即领取。");
         ValidateUserConfig(config);
         var defaultConfig = new Config();
+        var showSignalName = TrayApplication.DashboardShowEventName + ".SelfTest." + Guid.NewGuid().ToString("N");
+        if (TrayApplication.TrySignalExistingDashboard(showSignalName))
+            throw new InvalidOperationException("面板唤醒事件不存在时不得误报已通知现有守护。");
+        using (var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, showSignalName))
+        {
+            if (!TrayApplication.TrySignalExistingDashboard(showSignalName) || !showSignal.WaitOne(1000))
+                throw new InvalidOperationException("双击 EXE 必须能向现有守护发送打开面板信号。");
+        }
         if (IsVerifiedRouteDiscoveryStatus(new ApiAttemptResult(ApiAttemptKind.NeedsOcr, "network", FallbackReason: "网络失败")) ||
             IsVerifiedRouteDiscoveryStatus(new ApiAttemptResult(ApiAttemptKind.NeedsOcr, "forbidden", HttpStatus: 403, FallbackReason: "HTTP 403")) ||
             !IsVerifiedRouteDiscoveryStatus(new ApiAttemptResult(ApiAttemptKind.NeedsOcr, "unclaimed", HttpStatus: 200, FallbackReason: "STATUS_UNCLAIMED")) ||

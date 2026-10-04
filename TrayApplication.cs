@@ -7,10 +7,24 @@ namespace WorkBuddyAutoClaim;
 
 internal static class TrayApplication
 {
-    internal static int RunDaemon(Config config)
+    internal const string DashboardShowEventName = @"Local\WorkBuddyAutoClaim.DashboardShow.v1";
+
+    internal static bool TrySignalExistingDashboard(string eventName = DashboardShowEventName)
+    {
+        try
+        {
+            using var signal = EventWaitHandle.OpenExisting(eventName);
+            return signal.Set();
+        }
+        catch (WaitHandleCannotBeOpenedException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    internal static int RunDaemon(Config config, bool showDashboardOnStart = false)
     {
         ApplicationConfiguration.Initialize();
-        using var context = new TrayDaemonContext(config, smokeTest: false, screenshotPath: null);
+        using var context = new TrayDaemonContext(config, smokeTest: false, screenshotPath: null,
+            showDashboardOnStart);
         Application.Run(context);
         return context.ExitCode;
     }
@@ -32,6 +46,8 @@ internal sealed class TrayDaemonContext : ApplicationContext
     private readonly ToolStripMenuItem _startupItem;
     private readonly AutoResetEvent _configChanged = new(false);
     private readonly System.Windows.Forms.Timer _lifecycleTimer = new() { Interval = 500 };
+    private readonly EventWaitHandle _showDashboardEvent;
+    private readonly RegisteredWaitHandle _showDashboardRegistration;
     private readonly Task<int>? _schedulerTask;
     private int _retryInProgress;
     private int _startupOperationInProgress;
@@ -39,7 +55,8 @@ internal sealed class TrayDaemonContext : ApplicationContext
 
     internal int ExitCode { get; private set; }
 
-    internal TrayDaemonContext(Config initialConfig, bool smokeTest, string? screenshotPath)
+    internal TrayDaemonContext(Config initialConfig, bool smokeTest, string? screenshotPath,
+        bool showDashboardOnStart = false)
     {
         _icon = CreateTrayIcon();
         var menu = new ContextMenuStrip();
@@ -105,7 +122,24 @@ internal sealed class TrayDaemonContext : ApplicationContext
         _dashboard = new DashboardForm(StartRetry, () => Volatile.Read(ref _retryInProgress) != 0,
             () => _configChanged.Set(), statusLoader, smokeTest ? () => new Config() : null);
         _ = _dashboard.Handle;
+        _showDashboardEvent = new EventWaitHandle(false, EventResetMode.AutoReset,
+            TrayApplication.DashboardShowEventName);
+        _showDashboardRegistration = ThreadPool.RegisterWaitForSingleObject(_showDashboardEvent,
+            static (state, _) => ((TrayDaemonContext)state!).RequestShowDashboard(), this,
+            Timeout.InfiniteTimeSpan, executeOnlyOnce: false);
         BeginStartupStateRefresh();
+
+        if (showDashboardOnStart)
+        {
+            var showTimer = new System.Windows.Forms.Timer { Interval = 100 };
+            showTimer.Tick += (_, _) =>
+            {
+                showTimer.Stop();
+                ShowDashboard();
+                showTimer.Dispose();
+            };
+            showTimer.Start();
+        }
 
         if (smokeTest)
         {
@@ -170,6 +204,13 @@ internal sealed class TrayDaemonContext : ApplicationContext
         if (_dashboard.WindowState == FormWindowState.Minimized) _dashboard.WindowState = FormWindowState.Normal;
         _dashboard.BringToFront();
         _dashboard.Activate();
+    }
+
+    private void RequestShowDashboard()
+    {
+        if (_dashboard.IsDisposed || !_dashboard.IsHandleCreated) return;
+        try { _dashboard.BeginInvoke(ShowDashboard); }
+        catch (InvalidOperationException) { }
     }
 
     private void StartRetry()
@@ -283,6 +324,8 @@ internal sealed class TrayDaemonContext : ApplicationContext
     {
         if (disposing)
         {
+            _showDashboardRegistration.Unregister(null);
+            _showDashboardEvent.Dispose();
             _lifecycleTimer.Dispose();
             _notifyIcon.Dispose();
             _dashboard.Dispose();

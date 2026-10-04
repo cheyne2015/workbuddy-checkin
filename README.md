@@ -23,7 +23,7 @@
 - 默认每 `6` 小时检查本仓库最新稳定 GitHub Release。只有包名、版本、大小及 GitHub 提供的 SHA-256 digest 全部匹配才会安装；失败会回滚并恢复原守护。
 - 接口成功时不会启动 WorkBuddy 图形界面。只有 OCR 保底需要窗口：未运行时后台启动并在结束后关闭；原本前台则保持前台；原本最小化则完成后恢复最小化。
 - 成功、今日已领取、失败都会发送 Windows 通知中心通知，并保留三天。
-- 守护进程常驻在右下角通知区域：左键图标打开面板，右键可以打开面板、重试领取或退出守护。
+- 守护进程常驻在右下角通知区域：左键图标打开面板，右键可以打开面板、重试领取或退出守护；守护已运行时再次双击 `WorkBuddyAutoClaim.exe`，会唤醒现有进程的面板，不会再启动一个守护。
 - 右键菜单中的“开机启动”带勾选状态；取消勾选只关闭下次登录自启，当前守护不会退出。
 
 ## 守护面板
@@ -243,7 +243,7 @@ cd .\release
 - `state.json` 使用原子写入和 `.bak` 备份。两份状态都损坏时，当天安全停止并通知，不会重复领取。
 - 安装的 Windows 任务在登录时启动守护进程；守护异常退出时，任务计划会每分钟最多重启 3 次。
 - 安装、手动测试或安全测试结束时，工具优先请求任务计划恢复守护；只有新守护完成配置加载并主动发出就绪信号后才记录恢复成功，直接启动回退也执行同样确认。
-- `build.ps1` 同时生成 `artifacts\WorkBuddyAutoClaim-v1.3.4.zip`；包内不包含本机 `config.json`、PDB、状态或诊断数据。
+- `build.ps1` 同时生成 `artifacts\WorkBuddyAutoClaim-v1.3.5.zip`；包内不包含本机 `config.json`、PDB、状态或诊断数据。
 - 自动更新只接受 GitHub 最新稳定 Release 中精确命名的 ZIP，并核对 Release 元数据里的 SHA-256 digest；安装前暂存，覆盖失败或最终 EXE 哈希不符时恢复原文件，`release\config.json` 始终保留。
 - `%LOCALAPPDATA%\WorkBuddyAutoClaim\workbuddy-auto-claim.log` 只保留最近 30 天；`diagnostics\` 仅保留最新 20 份失败诊断。诊断包包含截图、OCR 原文、WorkBuddy 版本、窗口尺寸和 DPI；成功领取不会保留领取截图。
 
