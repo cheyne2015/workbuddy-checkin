@@ -33,6 +33,9 @@ internal static class Program
     private static readonly TimeSpan ManualTestHandoffTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan DaemonRestartConfirmationTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan OcrProcessTimeout = TimeSpan.FromSeconds(ExpectedOcrProcessTimeoutSeconds);
+    private static readonly object LegacyGrowthRewardRecoveryLock = new();
+    private static bool _legacyGrowthRewardRecoveryAttempted;
+    private static GrowthRewardSnapshot? _legacyGrowthRewardRecovery;
     private static readonly string BaseDir = AppContext.BaseDirectory;
     private static readonly string DataDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkBuddyAutoClaim");
@@ -5952,21 +5955,7 @@ internal static class Program
         var status = LoadRunStatus(RunStatusPath);
         if (status is not null)
         {
-            var logPath = Path.Combine(DataDirectory, "workbuddy-auto-claim.log");
-            if ((!status.LastGrowthRewardCredits.HasValue || !status.LastGrowthRewardAt.HasValue) &&
-                File.Exists(logPath))
-            {
-                var recovered = RecoverLastGrowthRewardFromLog(status, File.ReadLines(logPath));
-                if (recovered.LastGrowthRewardCredits != status.LastGrowthRewardCredits ||
-                    recovered.LastGrowthRewardAt != status.LastGrowthRewardAt)
-                {
-                    SaveRunStatus(recovered, RunStatusPath);
-                    Log($"已从历史日志恢复最近一次成长积分：+{recovered.LastGrowthRewardCredits}，" +
-                        $"时间 {recovered.LastGrowthRewardAt:yyyy-MM-dd HH:mm:ss}。");
-                    status = recovered;
-                }
-            }
-            return status;
+            return RecoverLegacyGrowthRewardFromRuntimeLog(status);
         }
         var stateLoad = LoadState();
         if (!stateLoad.IsUsable) return null;
@@ -6097,6 +6086,37 @@ internal static class Program
         return latestCredits.HasValue && latestAt.HasValue
             ? status with { LastGrowthRewardCredits = latestCredits, LastGrowthRewardAt = latestAt }
             : status;
+    }
+
+    private static RunStatus RecoverLegacyGrowthRewardFromRuntimeLog(RunStatus status)
+    {
+        if (status.LastGrowthRewardCredits.HasValue && status.LastGrowthRewardAt.HasValue) return status;
+        lock (LegacyGrowthRewardRecoveryLock)
+        {
+            if (!_legacyGrowthRewardRecoveryAttempted)
+            {
+                var logPath = Path.Combine(DataDirectory, "workbuddy-auto-claim.log");
+                if (File.Exists(logPath))
+                {
+                    var recovered = RecoverLastGrowthRewardFromLog(status, File.ReadLines(logPath));
+                    if (recovered.LastGrowthRewardCredits.HasValue && recovered.LastGrowthRewardAt.HasValue)
+                    {
+                        _legacyGrowthRewardRecovery = new GrowthRewardSnapshot(
+                            recovered.LastGrowthRewardCredits.Value, recovered.LastGrowthRewardAt.Value);
+                        Log($"已从历史日志恢复最近一次成长积分：+{_legacyGrowthRewardRecovery.Value.Credits}，" +
+                            $"时间 {_legacyGrowthRewardRecovery.Value.At:yyyy-MM-dd HH:mm:ss}；等待后台正常写入时持久化。");
+                    }
+                }
+                _legacyGrowthRewardRecoveryAttempted = true;
+            }
+            return _legacyGrowthRewardRecovery.HasValue
+                ? status with
+                {
+                    LastGrowthRewardCredits = _legacyGrowthRewardRecovery.Value.Credits,
+                    LastGrowthRewardAt = _legacyGrowthRewardRecovery.Value.At
+                }
+                : status;
+        }
     }
 
     private static CreditsValueSource? ToCachedCreditsSource(CreditsValueSource? source) => source switch
@@ -6290,6 +6310,7 @@ internal static class Program
     }
 
     private readonly record struct PersistentNotificationRequest(string Title, string Text, DateTimeOffset ExpiresAt);
+    private readonly record struct GrowthRewardSnapshot(int Credits, DateTimeOffset At);
 
     private static PersistentNotificationRequest BuildPersistentNotificationRequest(
         string title, string text, DateTimeOffset now) =>
