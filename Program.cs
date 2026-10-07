@@ -5721,6 +5721,49 @@ internal static class Program
                 LastGrowthRewardCredits = 10,
                 LastGrowthRewardAt = new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8))
             };
+            var firstRewardStatus = PreserveDashboardInsights(completedStatus with
+            {
+                GrowthCreditsGained = 10,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = null,
+                LastGrowthRewardAt = null
+            }, previous: null);
+            if (firstRewardStatus.LastGrowthRewardCredits != 10 ||
+                firstRewardStatus.LastGrowthRewardAt != firstRewardStatus.GrowthUpdatedAt)
+                throw new InvalidOperationException("首次成长奖励必须初始化最近一次积分记录。");
+            var legacyRewardStatus = completedStatus with
+            {
+                GrowthCreditsGained = 7,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 6, 4, 0, 12, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = null,
+                LastGrowthRewardAt = null
+            };
+            var preservedLegacyReward = PreserveDashboardInsights(completedStatus with
+            {
+                GrowthCreditsGained = 0,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 6, 8, 0, 11, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = null,
+                LastGrowthRewardAt = null
+            }, legacyRewardStatus);
+            if (preservedLegacyReward.LastGrowthRewardCredits != 7 ||
+                preservedLegacyReward.LastGrowthRewardAt != legacyRewardStatus.GrowthUpdatedAt)
+                throw new InvalidOperationException("旧状态的正成长积分必须在首次空轮询时迁移为最近一次记录。");
+            var recoveredFromLog = RecoverLastGrowthRewardFromLog(completedStatus with
+            {
+                ActivityCreditsRecordedTotal = 27,
+                GrowthCreditsGained = 0,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 7, 12, 0, 14, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = null,
+                LastGrowthRewardAt = null
+            }, new[]
+            {
+                "[2026-10-06 04:00:12] 成长中心轮询：领旅行礼物 +7 积分（本次 +共 7 积分）",
+                "[2026-10-07 04:00:07] 成长中心轮询：领旅行礼物 +10 积分（本次 +共 10 积分）",
+                "[2026-10-07 12:00:14] 成长中心轮询：今日旅行名额已用完"
+            });
+            if (recoveredFromLog.LastGrowthRewardCredits != 10 ||
+                recoveredFromLog.LastGrowthRewardAt != new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8)))
+                throw new InvalidOperationException("旧状态缺少最近奖励字段时必须从可信成长中心日志恢复最后一笔积分。");
             var preservedEmptyPoll = PreserveDashboardInsights(completedStatus with
             {
                 GrowthCreditsGained = 0,
@@ -5907,7 +5950,24 @@ internal static class Program
     internal static RunStatus? LoadRunStatus()
     {
         var status = LoadRunStatus(RunStatusPath);
-        if (status is not null) return status;
+        if (status is not null)
+        {
+            var logPath = Path.Combine(DataDirectory, "workbuddy-auto-claim.log");
+            if ((!status.LastGrowthRewardCredits.HasValue || !status.LastGrowthRewardAt.HasValue) &&
+                File.Exists(logPath))
+            {
+                var recovered = RecoverLastGrowthRewardFromLog(status, File.ReadLines(logPath));
+                if (recovered.LastGrowthRewardCredits != status.LastGrowthRewardCredits ||
+                    recovered.LastGrowthRewardAt != status.LastGrowthRewardAt)
+                {
+                    SaveRunStatus(recovered, RunStatusPath);
+                    Log($"已从历史日志恢复最近一次成长积分：+{recovered.LastGrowthRewardCredits}，" +
+                        $"时间 {recovered.LastGrowthRewardAt:yyyy-MM-dd HH:mm:ss}。");
+                    status = recovered;
+                }
+            }
+            return status;
+        }
         var stateLoad = LoadState();
         if (!stateLoad.IsUsable) return null;
         var state = stateLoad.State!;
@@ -5959,8 +6019,21 @@ internal static class Program
 
     private static RunStatus PreserveDashboardInsights(RunStatus status, RunStatus? previous)
     {
-        if (previous is null) return status;
+        if (previous is null)
+        {
+            return status.GrowthCreditsGained > 0
+                ? status with
+                {
+                    LastGrowthRewardCredits = status.GrowthCreditsGained,
+                    LastGrowthRewardAt = status.GrowthUpdatedAt ?? status.UpdatedAt
+                }
+                : status;
+        }
         var hasFreshBalance = !string.IsNullOrWhiteSpace(status.CurrentBalance);
+        var previousRewardCredits = previous.LastGrowthRewardCredits ??
+                                    (previous.GrowthCreditsGained > 0 ? previous.GrowthCreditsGained : null);
+        var previousRewardAt = previous.LastGrowthRewardAt ??
+                               (previous.GrowthCreditsGained > 0 ? previous.GrowthUpdatedAt : null);
         return status with
         {
             StreakDays = status.StreakDays ?? previous.StreakDays,
@@ -5988,10 +6061,10 @@ internal static class Program
                 : previous.GrowthCreditsGained,
             LastGrowthRewardCredits = status.GrowthCreditsGained > 0
                 ? status.GrowthCreditsGained
-                : status.LastGrowthRewardCredits ?? previous.LastGrowthRewardCredits,
+                : status.LastGrowthRewardCredits ?? previousRewardCredits,
             LastGrowthRewardAt = status.GrowthCreditsGained > 0
                 ? status.GrowthUpdatedAt ?? status.UpdatedAt
-                : status.LastGrowthRewardAt ?? previous.LastGrowthRewardAt,
+                : status.LastGrowthRewardAt ?? previousRewardAt,
             GrowthEnergy = status.GrowthUpdatedAt.HasValue ? status.GrowthEnergy : previous.GrowthEnergy,
             GrowthStreakDays = status.GrowthUpdatedAt.HasValue ? status.GrowthStreakDays : previous.GrowthStreakDays,
             GrowthNeedsAttention = status.GrowthUpdatedAt.HasValue
@@ -5999,6 +6072,31 @@ internal static class Program
                 : previous.GrowthNeedsAttention,
             GrowthModules = status.GrowthUpdatedAt.HasValue ? status.GrowthModules : previous.GrowthModules
         };
+    }
+
+    private static RunStatus RecoverLastGrowthRewardFromLog(RunStatus status, IEnumerable<string> lines)
+    {
+        if (status.LastGrowthRewardCredits.HasValue && status.LastGrowthRewardAt.HasValue) return status;
+        var pattern = new Regex(
+            @"^\[(?<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] 成长中心(?:轮询)?：.*本次 \+共 (?<credits>\d+) 积分",
+            RegexOptions.CultureInvariant);
+        int? latestCredits = null;
+        DateTimeOffset? latestAt = null;
+        foreach (var line in lines)
+        {
+            var match = pattern.Match(line);
+            if (!match.Success ||
+                !int.TryParse(match.Groups["credits"].Value, NumberStyles.None, CultureInfo.InvariantCulture,
+                    out var credits) || credits <= 0 ||
+                !DateTime.TryParseExact(match.Groups["timestamp"].Value, "yyyy-MM-dd HH:mm:ss",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out var timestamp))
+                continue;
+            latestCredits = credits;
+            latestAt = new DateTimeOffset(timestamp, TimeZoneInfo.Local.GetUtcOffset(timestamp));
+        }
+        return latestCredits.HasValue && latestAt.HasValue
+            ? status with { LastGrowthRewardCredits = latestCredits, LastGrowthRewardAt = latestAt }
+            : status;
     }
 
     private static CreditsValueSource? ToCachedCreditsSource(CreditsValueSource? source) => source switch
