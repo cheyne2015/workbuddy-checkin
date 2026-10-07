@@ -33,6 +33,8 @@ internal sealed record RunStatus
     public string? GrowthMessage { get; init; }
     public DateTimeOffset? GrowthUpdatedAt { get; init; }
     public int GrowthCreditsGained { get; init; }
+    public int? LastGrowthRewardCredits { get; init; }
+    public DateTimeOffset? LastGrowthRewardAt { get; init; }
     public int? GrowthEnergy { get; init; }
     public int? GrowthStreakDays { get; init; }
     public bool GrowthNeedsAttention { get; init; }
@@ -140,9 +142,20 @@ internal sealed record DashboardStatusView(string Title, string Balance, string 
         var reward = string.IsNullOrWhiteSpace(status.CreditGained) ? "" : $" · 本次 +{status.CreditGained}";
         var streak = status.StreakDays.HasValue ? $" · 连签 {status.StreakDays} 天" : "";
         var fallback = string.IsNullOrWhiteSpace(status.FallbackReason) ? "" : $" · 接口回退：{status.FallbackReason}";
+        var latestGrowthRewardCredits = status.LastGrowthRewardCredits ??
+                                        (status.GrowthCreditsGained > 0 ? status.GrowthCreditsGained : null);
+        var latestGrowthRewardAt = status.LastGrowthRewardAt ??
+                                   (status.GrowthCreditsGained > 0 ? status.GrowthUpdatedAt : null);
         var growth = status.GrowthUpdatedAt.HasValue
-            ? $"\n成长中心：本轮 +{status.GrowthCreditsGained} 积分 · {status.GrowthUpdatedAt.Value.LocalDateTime:MM-dd HH:mm}" +
-              (status.GrowthNeedsAttention ? " · 需要处理" : "")
+            ? status.GrowthCreditsGained > 0
+                ? $"\n成长中心：本轮 +{status.GrowthCreditsGained} 积分 · 最近轮询 {status.GrowthUpdatedAt.Value.LocalDateTime:MM-dd HH:mm}" +
+                  (status.GrowthNeedsAttention ? " · 需要处理" : "")
+                : latestGrowthRewardCredits.HasValue && latestGrowthRewardAt.HasValue
+                    ? $"\n成长中心：最近一次 +{latestGrowthRewardCredits.Value} 积分 · {latestGrowthRewardAt.Value.LocalDateTime:MM-dd HH:mm}" +
+                      $" · 最近轮询 {status.GrowthUpdatedAt.Value.LocalDateTime:MM-dd HH:mm}" +
+                      (status.GrowthNeedsAttention ? " · 需要处理" : "")
+                    : $"\n成长中心：本轮 +0 积分 · 最近轮询 {status.GrowthUpdatedAt.Value.LocalDateTime:MM-dd HH:mm}" +
+                      (status.GrowthNeedsAttention ? " · 需要处理" : "")
             : "";
         var route = string.IsNullOrWhiteSpace(status.RouteDiscoveryMessage) ? "" :
             $"\n接口路由（{status.RouteDiscoveryUpdatedAt?.LocalDateTime:MM-dd HH:mm}）：{status.RouteDiscoveryMessage}";
@@ -162,6 +175,8 @@ internal sealed record GrowthCenterDashboardView(
     string CheckInCreditsTotal,
     string ActivityCreditsRecordedTotal,
     string ActivityCreditsThisRun,
+    string LatestReward,
+    string LatestRewardAt,
     string StreakDays,
     string Energy,
     string UpdatedAt,
@@ -198,28 +213,34 @@ internal sealed record GrowthCenterDashboardView(
                 ? detail
                 : "暂无记录")).ToArray();
         var streak = status.StreakDays ?? status.GrowthStreakDays;
+        var latestRewardCredits = status.LastGrowthRewardCredits ??
+                                  (status.GrowthCreditsGained > 0 ? status.GrowthCreditsGained : null);
+        var latestRewardAt = status.LastGrowthRewardAt ??
+                             (status.GrowthCreditsGained > 0 ? status.GrowthUpdatedAt : null);
         return new GrowthCenterDashboardView(
             balance,
             source,
             FormatCredits(RunStatusCheckInCredits.Resolve(status)),
             status.ActivityCreditsRecordedTotal?.ToString(CultureInfo.InvariantCulture) ?? "尚未开始统计",
             $"+{status.GrowthCreditsGained}",
+            latestRewardCredits.HasValue ? $"+{latestRewardCredits.Value}" : "--",
+            latestRewardAt?.LocalDateTime.ToString("MM-dd HH:mm") ?? "尚无记录",
             streak.HasValue ? $"{streak.Value} 天" : "--",
             status.GrowthEnergy?.ToString(CultureInfo.InvariantCulture) ?? "--",
-            status.GrowthUpdatedAt?.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss") ?? "--",
+            status.GrowthUpdatedAt?.LocalDateTime.ToString("MM-dd HH:mm") ?? "--",
             !status.GrowthUpdatedAt.HasValue
                 ? "暂无成长中心执行记录"
                 : status.GrowthNeedsAttention
                     ? "部分项目需要处理，请查看下方明细。"
                     : status.GrowthCreditsGained > 0
                         ? $"本轮已完成，共获得 {status.GrowthCreditsGained} 积分。"
-                        : "本轮已完成，暂无新增积分。",
+                        : "最近轮询完成，本轮暂无新增积分；最近一次成功领取记录已保留。",
             modules,
             status.GrowthNeedsAttention);
     }
 
     private static GrowthCenterDashboardView Empty(string summary) =>
-        new("--", "尚未读取", "--", "尚未开始统计", "+0", "--", "--", "--", summary,
+        new("--", "尚未读取", "--", "尚未开始统计", "+0", "--", "尚无记录", "--", "--", "--", summary,
             GrowthModuleCatalog.Visible.Select(module => new GrowthModuleView(module.Key, module.Title, "暂无记录")).ToArray(), false);
 
     private static string FormatCredits(string? value)

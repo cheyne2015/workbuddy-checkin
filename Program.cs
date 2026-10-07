@@ -5690,6 +5690,57 @@ internal static class Program
                 growthCenterView.Modules[0].Detail != "领旅行礼物 +20 积分" ||
                 growthCenterView.Modules[1].Detail != "任务无可领取项")
                 throw new InvalidOperationException("成长中心页必须分项展示真实余额、签到累计、活动积分、连续领取天数、能量和模块结果。");
+            var retainedRewardView = GrowthCenterDashboardView.From(completedStatus with
+            {
+                ActivityCreditsRecordedTotal = 27,
+                GrowthCreditsGained = 0,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 7, 12, 0, 14, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = 10,
+                LastGrowthRewardAt = new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8))
+            });
+            if (retainedRewardView.ActivityCreditsRecordedTotal != "27" ||
+                retainedRewardView.LatestReward != "+10" ||
+                retainedRewardView.LatestRewardAt != "10-07 04:00" ||
+                retainedRewardView.UpdatedAt != "10-07 12:00" ||
+                !retainedRewardView.Summary.Contains("本轮暂无新增积分", StringComparison.Ordinal))
+                throw new InvalidOperationException("空轮询不得覆盖成长中心最近一次积分和领取时间，且必须单独展示最近轮询时间。");
+            var retainedOverview = DashboardStatusView.From(completedStatus with
+            {
+                GrowthCreditsGained = 0,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 7, 12, 0, 14, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = 10,
+                LastGrowthRewardAt = new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8))
+            });
+            if (!retainedOverview.Detail.Contains("最近一次 +10 积分 · 10-07 04:00", StringComparison.Ordinal) ||
+                !retainedOverview.Detail.Contains("最近轮询 10-07 12:00", StringComparison.Ordinal))
+                throw new InvalidOperationException("概览页不得用空轮询的 0 分掩盖最近一次成长积分记录。");
+            var priorRewardStatus = completedStatus with
+            {
+                GrowthCreditsGained = 10,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = 10,
+                LastGrowthRewardAt = new DateTimeOffset(2026, 10, 7, 4, 0, 7, TimeSpan.FromHours(8))
+            };
+            var preservedEmptyPoll = PreserveDashboardInsights(completedStatus with
+            {
+                GrowthCreditsGained = 0,
+                GrowthUpdatedAt = new DateTimeOffset(2026, 10, 7, 12, 0, 14, TimeSpan.FromHours(8)),
+                LastGrowthRewardCredits = null,
+                LastGrowthRewardAt = null
+            }, priorRewardStatus);
+            if (preservedEmptyPoll.LastGrowthRewardCredits != 10 ||
+                preservedEmptyPoll.LastGrowthRewardAt != priorRewardStatus.LastGrowthRewardAt)
+                throw new InvalidOperationException("持久化空轮询时必须保留最近一次成长积分记录。");
+            var replacementRewardAt = new DateTimeOffset(2026, 10, 8, 4, 0, 5, TimeSpan.FromHours(8));
+            var replacedReward = PreserveDashboardInsights(completedStatus with
+            {
+                GrowthCreditsGained = 7,
+                GrowthUpdatedAt = replacementRewardAt,
+                LastGrowthRewardCredits = null,
+                LastGrowthRewardAt = null
+            }, preservedEmptyPoll);
+            if (replacedReward.LastGrowthRewardCredits != 7 || replacedReward.LastGrowthRewardAt != replacementRewardAt)
+                throw new InvalidOperationException("新一轮领取积分时必须替换最近一次成长积分记录。");
             var cachedGrowthView = GrowthCenterDashboardView.From(completedStatus with
             {
                 CurrentBalance = null,
@@ -5935,6 +5986,12 @@ internal static class Program
             GrowthCreditsGained = status.GrowthUpdatedAt.HasValue
                 ? status.GrowthCreditsGained
                 : previous.GrowthCreditsGained,
+            LastGrowthRewardCredits = status.GrowthCreditsGained > 0
+                ? status.GrowthCreditsGained
+                : status.LastGrowthRewardCredits ?? previous.LastGrowthRewardCredits,
+            LastGrowthRewardAt = status.GrowthCreditsGained > 0
+                ? status.GrowthUpdatedAt ?? status.UpdatedAt
+                : status.LastGrowthRewardAt ?? previous.LastGrowthRewardAt,
             GrowthEnergy = status.GrowthUpdatedAt.HasValue ? status.GrowthEnergy : previous.GrowthEnergy,
             GrowthStreakDays = status.GrowthUpdatedAt.HasValue ? status.GrowthStreakDays : previous.GrowthStreakDays,
             GrowthNeedsAttention = status.GrowthUpdatedAt.HasValue

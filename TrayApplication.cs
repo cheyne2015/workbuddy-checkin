@@ -459,7 +459,7 @@ internal sealed class DashboardForm : Form
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 196));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -477,7 +477,7 @@ internal sealed class DashboardForm : Form
         stats.Controls.Add(BuildStatCard("签到累计（服务端）", _growthCheckInCreditsValue), 1, 0);
         stats.Controls.Add(BuildStatCard("活动累计（本机记录）", _growthActivityTotalValue), 2, 0);
         stats.Controls.Add(BuildStatCard("连续领取", _growthStreakValue), 0, 1);
-        stats.Controls.Add(BuildStatCard("本轮活动积分", _growthCreditsValue), 1, 1);
+        stats.Controls.Add(BuildStatCard("最近一次积分", _growthCreditsValue), 1, 1);
         stats.Controls.Add(BuildStatCard("当前能量", _growthEnergyValue), 2, 1);
 
         _growthUpdatedValue.Dock = DockStyle.Fill;
@@ -764,10 +764,11 @@ internal sealed class DashboardForm : Form
         _growthCheckInCreditsValue.Text = growthView.CheckInCreditsTotal;
         _growthActivityTotalValue.Text = growthView.ActivityCreditsRecordedTotal;
         _growthStreakValue.Text = growthView.StreakDays;
-        _growthCreditsValue.Text = growthView.ActivityCreditsThisRun;
+        _growthCreditsValue.Text = growthView.LatestReward;
         _growthEnergyValue.Text = growthView.Energy;
         _growthUpdatedValue.Text = "余额来源：" + growthView.CurrentBalanceSource.Replace('\n', ' ') +
-                                   " · 成长中心最近更新：" + growthView.UpdatedAt;
+                                   "\n最近领取：" + growthView.LatestRewardAt +
+                                   " · 最近轮询：" + growthView.UpdatedAt;
         _growthSummaryValue.Text = growthView.Summary;
         _growthSummaryValue.ForeColor = growthView.NeedsAttention
             ? Color.FromArgb(232, 93, 88)
