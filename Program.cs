@@ -6002,7 +6002,7 @@ internal static class Program
 
     private static RunStatus PreserveDashboardInsights(RunStatus status)
     {
-        var previous = LoadRunStatus(RunStatusPath);
+        var previous = LoadRunStatus();
         return PreserveDashboardInsights(status, previous);
     }
 
@@ -6095,18 +6095,26 @@ internal static class Program
         {
             if (!_legacyGrowthRewardRecoveryAttempted)
             {
-                var logPath = Path.Combine(DataDirectory, "workbuddy-auto-claim.log");
-                if (File.Exists(logPath))
+                try
                 {
-                    var recovered = RecoverLastGrowthRewardFromLog(status, File.ReadLines(logPath));
-                    if (recovered.LastGrowthRewardCredits.HasValue && recovered.LastGrowthRewardAt.HasValue)
+                    var logPath = Path.Combine(DataDirectory, "workbuddy-auto-claim.log");
+                    if (File.Exists(logPath))
                     {
-                        _legacyGrowthRewardRecovery = new GrowthRewardSnapshot(
-                            recovered.LastGrowthRewardCredits.Value, recovered.LastGrowthRewardAt.Value);
-                        Log($"已从历史日志恢复最近一次成长积分：+{_legacyGrowthRewardRecovery.Value.Credits}，" +
-                            $"时间 {_legacyGrowthRewardRecovery.Value.At:yyyy-MM-dd HH:mm:ss}；等待后台正常写入时持久化。");
+                        var recovered = RecoverLastGrowthRewardFromLog(status, File.ReadLines(logPath));
+                        if (recovered.LastGrowthRewardCredits.HasValue && recovered.LastGrowthRewardAt.HasValue)
+                        {
+                            _legacyGrowthRewardRecovery = new GrowthRewardSnapshot(
+                                recovered.LastGrowthRewardCredits.Value, recovered.LastGrowthRewardAt.Value);
+                            try
+                            {
+                                Log($"已从历史日志恢复最近一次成长积分：+{_legacyGrowthRewardRecovery.Value.Credits}，" +
+                                    $"时间 {_legacyGrowthRewardRecovery.Value.At:yyyy-MM-dd HH:mm:ss}；等待后台正常写入时持久化。");
+                            }
+                            catch { }
+                        }
                     }
                 }
+                catch { }
                 _legacyGrowthRewardRecoveryAttempted = true;
             }
             return _legacyGrowthRewardRecovery.HasValue
