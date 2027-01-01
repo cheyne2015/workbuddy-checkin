@@ -244,7 +244,9 @@ cd .\release
 - 安装的 Windows 任务在登录时启动守护进程；守护异常退出时，任务计划会每分钟最多重启 3 次。
 - 安装、手动测试或安全测试结束时，工具优先请求任务计划恢复守护；只有新守护完成配置加载并主动发出就绪信号后才记录恢复成功，直接启动回退也执行同样确认。
 - `build.ps1` 同时生成 `artifacts\WorkBuddyAutoClaim-v1.3.7.zip`；包内不包含本机 `config.json`、PDB、状态或诊断数据。
-- 自动更新只接受 GitHub 最新稳定 Release 中精确命名的 ZIP，并核对 Release 元数据里的 SHA-256 digest；安装前暂存，覆盖失败或最终 EXE 哈希不符时恢复原文件，`release\config.json` 始终保留。
+- 自动更新先下载并校验 GitHub 稳定版 ZIP。可写目录无需提权。受保护目录只从本项目官方仓库更新，只请求一次管理员确认，并通过原有的普通权限计划任务恢复守护。取消确认时当前守护继续运行。
+- 替换前暂停匹配的计划任务并等待旧守护退出，再备份文件、配置及任务定义。替换后逐个校验文件，守护从目标路径就绪后才算成功。复制、校验或新版启动失败时恢复原文件并尝试重启旧守护。配置、领取状态和日志沿用原位置。
+- 更新日志及备份位于 `%LOCALAPPDATA%\WorkBuddyAutoClaim\update-history.log` 和 `update-backups`。离线自测 `--update-test` 使用临时目录与退出探针，不连接服务端或触发领取。
 - `%LOCALAPPDATA%\WorkBuddyAutoClaim\workbuddy-auto-claim.log` 只保留最近 30 天；`diagnostics\` 仅保留最新 20 份失败诊断。诊断包包含截图、OCR 原文、WorkBuddy 版本、窗口尺寸和 DPI；成功领取不会保留领取截图。
 
 失败通知除余额外，还会包含失败阶段、已执行尝试次数，以及 WorkBuddy 是保留原前台、保留后台最小化，还是由工具启动后关闭。

@@ -58,6 +58,7 @@ internal static class Program
         if (command == "--growth-test") return GrowthCenterSelfTests.RunPublic();
         if (command == "--route-discovery-test") return RouteDiscoverySelfTests.RunPublic();
         if (command == "--update-test") return AutomaticUpdateSelfTests.RunPublic();
+        if (command == "--update-offline-probe") return AutomaticUpdateSelfTests.RunOfflineProbe();
         if (command == "--api-status-test") return RunApiStatusTest();
         if (command == "--api-balance-test") return RunApiBalanceTest();
         if (command == "--ui-smoke-test") return TrayApplication.RunSmokeTest(args.Skip(1).FirstOrDefault());

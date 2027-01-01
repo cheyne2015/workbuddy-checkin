@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -20,11 +22,15 @@ internal sealed class UpdateApplyPlan
     public string StagedRoot { get; set; } = "";
     public string TargetRoot { get; set; } = "";
     public string ExpectedExeSha256 { get; set; } = "";
+    public string HandoffEvent { get; set; } = "";
+    public string ArchivePath { get; set; } = "";
+    public Dictionary<string, string> FileHashes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal static class AutomaticUpdater
 {
     private const string DaemonReadyEventName = "WorkBuddyAutoClaim.DaemonReady";
+    private const string OfficialRepository = "cheyne2015/workbuddy-checkin";
     private static readonly TimeSpan DaemonReadyTimeout = TimeSpan.FromSeconds(10);
     private const int MaximumReleaseMetadataBytes = 1_048_576;
     private const int MaximumArchiveBytes = 100 * 1024 * 1024;
@@ -36,6 +42,18 @@ internal static class AutomaticUpdater
         "github-releases.githubusercontent.com"
     };
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly string[] RuntimeFiles =
+    [
+        "WorkBuddyAutoClaim.exe", "WorkBuddyAutoClaim.dll", "WorkBuddyAutoClaim.deps.json",
+        "WorkBuddyAutoClaim.runtimeconfig.json", "CommunityToolkit.WinUI.Notifications.dll",
+        "Microsoft.Windows.SDK.NET.dll", "WinRT.Runtime.dll"
+    ];
+    private static readonly HashSet<string> AllowedPackageFiles = new(
+        RuntimeFiles.Concat(["workbuddy-ocr.ps1", "config.example.json"]).Select(name => Path.Combine("release", name))
+            .Concat(["install.cmd", "uninstall.cmd", "README.md", "QUICKSTART-ZH.txt", "THIRD_PARTY_NOTICES.md",
+                @"docs\images\tray-icon.png", @"docs\images\dashboard-overview.png",
+                @"docs\images\dashboard-overview-growth.png", @"docs\images\dashboard-overview-settings.png"]),
+        StringComparer.OrdinalIgnoreCase);
     private static readonly string ResultPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "WorkBuddyAutoClaim", "update-result.json");
@@ -44,6 +62,10 @@ internal static class AutomaticUpdater
         HttpMessageHandler? handler = null)
     {
         var repository = NormalizeRepository(config.UpdateGitHubRepository);
+        var targetRoot = ResolveInstallRoot(currentExecutable);
+        var elevate = RequiresElevation(targetRoot) && !IsAdministrator();
+        if ((elevate || IsAdministrator()) && !string.Equals(repository, OfficialRepository, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("受保护目录只允许从项目官方仓库自动更新。");
         var currentVersion = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);
         using var client = CreateClient(handler);
         var metadataUri = new Uri($"https://api.github.com/repos/{repository}/releases/latest");
@@ -52,7 +74,7 @@ internal static class AutomaticUpdater
         if (release is null) return new AutomaticUpdateResult(false, false, "当前已是最新版本。");
 
         var updateRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "WorkBuddyAutoClaim", "updates", "v" + release.Version);
+            "WorkBuddyAutoClaim", "updates", "v" + release.Version + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(updateRoot);
         var archivePath = Path.Combine(updateRoot, release.Asset.Name);
         var bytes = DownloadBytes(client, release.Asset.DownloadUri, MaximumArchiveBytes, allowGitHubRedirects: true);
@@ -64,37 +86,55 @@ internal static class AutomaticUpdater
         File.WriteAllBytes(archivePath, bytes);
 
         var extracted = Path.Combine(updateRoot, "extracted");
-        if (Directory.Exists(extracted)) Directory.Delete(extracted, recursive: true);
         Directory.CreateDirectory(extracted);
         var stagedRoot = ExtractVerifiedPackage(archivePath, extracted);
         var stagedExe = Path.Combine(stagedRoot, "release", "WorkBuddyAutoClaim.exe");
         ValidateStagedExecutable(stagedExe, release.Version);
 
-        var targetRoot = ResolveInstallRoot(currentExecutable);
+        if (!PathsEqual(currentExecutable, InstalledExecutable(targetRoot)))
+            throw new InvalidOperationException("自动更新要求标准 release 安装目录。");
         var plan = new UpdateApplyPlan
         {
             ParentProcessId = Environment.ProcessId,
             StagedRoot = stagedRoot,
             TargetRoot = targetRoot,
-            ExpectedExeSha256 = Sha256File(stagedExe)
+            ExpectedExeSha256 = Sha256File(stagedExe),
+            HandoffEvent = "WorkBuddyAutoClaim.Update." + Guid.NewGuid().ToString("N"),
+            ArchivePath = archivePath,
+            FileHashes = PackageFiles(stagedRoot).ToDictionary(path => path, path => Sha256File(Path.Combine(stagedRoot, path)),
+                StringComparer.OrdinalIgnoreCase)
         };
         var planPath = Path.Combine(updateRoot, "apply-plan.json");
         File.WriteAllText(planPath, JsonSerializer.Serialize(plan, JsonOptions), new UTF8Encoding(false));
-        var startInfo = new ProcessStartInfo(stagedExe)
+        // Use the currently installed updater implementation, even when the incoming release is broken.
+        var worker = Path.Combine(updateRoot, "worker");
+        Directory.CreateDirectory(worker);
+        foreach (var name in RuntimeFiles)
+            File.Copy(Path.Combine(Path.GetDirectoryName(currentExecutable)!, name), Path.Combine(worker, name));
+        using var handoff = new EventWaitHandle(false, EventResetMode.ManualReset, plan.HandoffEvent);
+        using var ready = new EventWaitHandle(false, EventResetMode.AutoReset, DaemonReadyEventName);
+        Process process;
+        try
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(stagedExe)!
-        };
-        startInfo.ArgumentList.Add("--apply-update");
-        startInfo.ArgumentList.Add(planPath);
-        _ = Process.Start(startInfo) ?? throw new InvalidOperationException("无法启动更新交接进程。");
+            process = Process.Start(CreateWorkerStartInfo(Path.Combine(worker, "WorkBuddyAutoClaim.exe"), planPath, elevate))
+                ?? throw new InvalidOperationException("无法启动更新交接进程。");
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return new AutomaticUpdateResult(true, false, "已取消管理员确认，当前守护继续运行。", release.Version.ToString());
+        }
+        using var workerProcess = process;
+        var deadline = Stopwatch.StartNew();
+        while (!handoff.WaitOne(200))
+        {
+            if (workerProcess.HasExited || deadline.Elapsed > TimeSpan.FromSeconds(45))
+                throw new InvalidOperationException("更新器未接受交接，当前守护继续运行。");
+        }
         return new AutomaticUpdateResult(true, true, $"已下载并验证 v{release.Version}，准备自动更新。", release.Version.ToString());
     }
 
     internal static int ApplyUpdatePlan(string? planPath)
     {
-        string? targetExe = null;
         try
         {
             if (string.IsNullOrWhiteSpace(planPath) || !File.Exists(planPath)) return 2;
@@ -104,30 +144,215 @@ internal static class AutomaticUpdater
             var fullPlanPath = Path.GetFullPath(planPath);
             if (!fullPlanPath.StartsWith(updateRoot, StringComparison.OrdinalIgnoreCase)) return 2;
             var plan = JsonSerializer.Deserialize<UpdateApplyPlan>(File.ReadAllText(planPath, Encoding.UTF8));
-            if (plan is null || plan.SchemaVersion != 1 || plan.ParentProcessId <= 0) return 2;
+            if (plan is null || plan.SchemaVersion != 1 || plan.ParentProcessId <= 0 ||
+                !Regex.IsMatch(plan.HandoffEvent, @"\AWorkBuddyAutoClaim\.Update\.[a-f0-9]{32}\z")) return 2;
             var stagedRoot = Path.GetFullPath(plan.StagedRoot);
             if (!stagedRoot.StartsWith(updateRoot, StringComparison.OrdinalIgnoreCase)) return 2;
-            targetExe = Path.Combine(Path.GetFullPath(plan.TargetRoot), "release", "WorkBuddyAutoClaim.exe");
-            if (!File.Exists(targetExe)) return 2;
-            return ExecuteApplyPlan(plan, WaitForParent, StartDaemon, WriteResult);
+            var targetExe = InstalledExecutable(plan.TargetRoot);
+            RejectReparsePoints(targetExe);
+            RejectReparsePoints(stagedRoot);
+            using var parent = Process.GetProcessById(plan.ParentProcessId);
+            if (!PathsEqual(parent.MainModule?.FileName, targetExe) || parent.SessionId != Process.GetCurrentProcess().SessionId)
+                return 2;
+            using var handoff = EventWaitHandle.OpenExisting(plan.HandoffEvent);
+            using var ready = EventWaitHandle.OpenExisting(DaemonReadyEventName);
+            using var task = UpdateTask.Open(targetExe);
+            if (IsAdministrator() && task?.Enabled != true)
+                throw new InvalidOperationException("受保护目录需要已启用且指向本安装的普通权限登录任务。");
+            if (IsAdministrator()) VerifyOfficialArchive(plan, updateRoot, targetExe);
+            ValidatePackage(plan);
+            var backup = Path.Combine(Path.GetDirectoryName(ResultPath)!, "update-backups",
+                DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(backup);
+            task?.SaveDefinition(Path.Combine(backup, "task.xml"));
+            try
+            {
+                task?.Suspend();
+                handoff.Set();
+                return ExecuteApplyPlan(plan, _ => parent.WaitForExit(120_000) && CountInstalledProcesses(targetExe) == 0,
+                    path => StartDaemon(path, ready, task), WriteResult, backup,
+                    beforeRollback: () => task?.StopForRollback());
+            }
+            finally { task?.RestoreEnabled(); }
         }
-        catch (Exception ex) { WriteResult("自动更新交接计划无效：" + ex.Message, success: false); return 1; }
+        catch (Exception ex) { WriteResult("自动更新交接失败：" + ex.Message, success: false); return 1; }
+    }
+
+    private static void VerifyOfficialArchive(UpdateApplyPlan plan, string updateRoot, string targetExe)
+    {
+        var path = Path.GetFullPath(plan.ArchivePath);
+        if (!path.StartsWith(updateRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("待校验的 ZIP 不在更新目录中。");
+        RejectReparsePoints(path);
+        using var client = CreateClient(null);
+        var uri = new Uri($"https://api.github.com/repos/{OfficialRepository}/releases/latest");
+        var metadata = DownloadBytes(client, uri, MaximumReleaseMetadataBytes, allowGitHubRedirects: false);
+        var current = new Version(FileVersionInfo.GetVersionInfo(targetExe).FileVersion!);
+        var release = ParseRelease(Encoding.UTF8.GetString(metadata), current)
+            ?? throw new InvalidDataException("官方仓库没有可安装的新版本。");
+        using var stream = File.OpenRead(path);
+        if (stream.Length != release.Asset.Size ||
+            !string.Equals(Convert.ToHexString(SHA256.HashData(stream)), release.Asset.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("管理员交接时的官方 ZIP 校验失败。");
+        stream.Position = 0;
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        var prefix = $"WorkBuddyAutoClaim-v{release.Version}/";
+        var trusted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in archive.Entries.Where(entry => entry.Name.Length != 0))
+        {
+            if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal))
+                throw new InvalidDataException("官方 ZIP 根目录与版本不符。");
+            var relative = entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar);
+            if (!AllowedPackageFiles.Contains(relative)) throw new InvalidDataException("官方 ZIP 文件清单无效。");
+            using var content = entry.Open();
+            trusted.Add(relative, Convert.ToHexString(SHA256.HashData(content)));
+        }
+        plan.FileHashes = trusted;
+        plan.ExpectedExeSha256 = trusted[Path.Combine("release", "WorkBuddyAutoClaim.exe")];
+    }
+
+    internal static ProcessStartInfo CreateWorkerStartInfo(string executable, string planPath, bool elevate)
+    {
+        var info = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = elevate,
+            Verb = elevate ? "runas" : "",
+            CreateNoWindow = !elevate,
+            WorkingDirectory = Path.GetDirectoryName(executable)!
+        };
+        info.ArgumentList.Add("--apply-update");
+        info.ArgumentList.Add(planPath);
+        return info;
+    }
+
+    private static bool RequiresElevation(string root)
+    {
+        var directories = new[] { root, Path.Combine(root, "release") };
+        foreach (var directory in directories)
+        {
+            try
+            {
+                using var probe = new FileStream(Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp"),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+        return false;
+    }
+
+    private static bool IsAdministrator()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    private static string InstalledExecutable(string root) =>
+        Path.GetFullPath(Path.Combine(root, "release", "WorkBuddyAutoClaim.exe"));
+
+    private static bool PathsEqual(string? a, string b) =>
+        a is not null && string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
+    private static int CountInstalledProcesses(string executable)
+    {
+        var count = 0;
+        foreach (var process in Process.GetProcessesByName("WorkBuddyAutoClaim"))
+        {
+            using (process)
+            {
+                try { if (PathsEqual(process.MainModule?.FileName, executable)) count++; }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (InvalidOperationException) { }
+            }
+        }
+        return count;
+    }
+
+    private sealed class UpdateTask(object task, string executable, bool enabled) : IDisposable
+    {
+        private dynamic Task => task;
+        internal bool Enabled { get; } = enabled;
+
+        internal static UpdateTask? Open(string executable)
+        {
+            object? service = null, folder = null, registered = null, definition = null, actions = null,
+                action = null, principal = null;
+            try
+            {
+                service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!);
+                ((dynamic)service!).Connect();
+                folder = ((dynamic)service).GetFolder("\\");
+                registered = ((dynamic)folder).GetTask("WorkBuddy Auto Claim");
+                definition = ((dynamic)registered).Definition;
+                actions = ((dynamic)definition).Actions;
+                if ((int)((dynamic)actions).Count != 1) return null;
+                action = ((dynamic)actions).Item(1);
+                principal = ((dynamic)definition).Principal;
+                if ((int)((dynamic)action).Type != 0 ||
+                    !PathsEqual(((string)((dynamic)action).Path).Trim('"'), executable) ||
+                    ((string)((dynamic)action).Arguments).Trim() != "--daemon" ||
+                    (int)((dynamic)principal).RunLevel != 0 || (int)((dynamic)principal).LogonType != 3)
+                    return null;
+                var result = new UpdateTask(registered, executable, (bool)((dynamic)registered).Enabled);
+                registered = null;
+                return result;
+            }
+            catch (COMException ex) when (Program.IsTaskNotFoundHResult(ex.HResult)) { return null; }
+            finally
+            {
+                foreach (var item in new[] { principal, action, actions, definition, registered, folder, service })
+                    if (item is not null) Marshal.FinalReleaseComObject(item);
+            }
+        }
+
+        internal void Suspend() { if (Enabled) Task.Enabled = false; }
+        internal void SaveDefinition(string path) => File.WriteAllText(path, (string)Task.Xml, Encoding.Unicode);
+        internal void RestoreEnabled() { if ((bool)Task.Enabled != Enabled) Task.Enabled = Enabled; }
+        internal void Start()
+        {
+            RestoreEnabled();
+            object running = Task.Run(null);
+            Marshal.FinalReleaseComObject(running);
+        }
+        internal void StopForRollback()
+        {
+            Suspend();
+            if (!Enabled) return;
+            if (CountInstalledProcesses(executable) > 0)
+            {
+                try { Task.Stop(0); }
+                catch (COMException) { /* The task can forbid hard termination. Stop only the verified executable below. */ }
+                foreach (var process in Process.GetProcessesByName("WorkBuddyAutoClaim"))
+                {
+                    using (process)
+                    {
+                        try { if (PathsEqual(process.MainModule?.FileName, executable)) process.Kill(); }
+                        catch (InvalidOperationException) { }
+                        catch (System.ComponentModel.Win32Exception) when (process.HasExited) { }
+                    }
+                }
+            }
+            var deadline = Stopwatch.StartNew();
+            while (CountInstalledProcesses(executable) > 0 && deadline.Elapsed < DaemonReadyTimeout)
+                Thread.Sleep(100);
+            if (CountInstalledProcesses(executable) > 0) throw new InvalidOperationException("新版守护仍占用安装文件。");
+        }
+        public void Dispose() => Marshal.FinalReleaseComObject(task);
     }
 
     internal static int ExecuteApplyPlan(UpdateApplyPlan plan, Func<int, bool> waitForParent,
-        Action<string> startDaemon, Action<string, bool> writeResult, string? backupRoot = null)
+        Action<string> startDaemon, Action<string, bool> writeResult, string? backupRoot = null,
+        Action? beforeRollback = null)
     {
-        if (!waitForParent(plan.ParentProcessId)) return 3;
-        var targetExe = Path.Combine(Path.GetFullPath(plan.TargetRoot), "release", "WorkBuddyAutoClaim.exe");
+        if (!waitForParent(plan.ParentProcessId))
+        {
+            writeResult("旧守护未在期限内退出，未替换文件。", false);
+            return 3;
+        }
+        var targetExe = InstalledExecutable(plan.TargetRoot);
         try
         {
-            ApplyFiles(plan.StagedRoot, plan.TargetRoot, plan.ExpectedExeSha256, backupRoot);
-            try { startDaemon(targetExe); }
-            catch (Exception ex)
-            {
-                writeResult("自动更新已安装，但守护重启失败，请手动启动程序：" + ex.Message, false);
-                return 4;
-            }
+            ApplyFiles(plan.StagedRoot, plan.TargetRoot, plan.ExpectedExeSha256, backupRoot,
+                afterInstall: () => startDaemon(targetExe), beforeRollback: beforeRollback, expectedFiles: plan.FileHashes);
             writeResult("自动更新安装成功，已重新启动守护。", true);
             return 0;
         }
@@ -137,7 +362,7 @@ internal static class AutomaticUpdater
                 ? "自动更新安装失败，且原文件未能完全恢复："
                 : "自动更新安装失败，原文件已恢复：";
             Exception? restartError = null;
-            if (File.Exists(targetExe))
+            if (File.Exists(targetExe) && !ex.Message.Contains("回滚未完全成功", StringComparison.Ordinal))
             {
                 try { startDaemon(targetExe); }
                 catch (Exception restoreFailure) { restartError = restoreFailure; }
@@ -150,16 +375,6 @@ internal static class AutomaticUpdater
             writeResult(recovery + ex.Message, false);
             return 1;
         }
-    }
-
-    private static bool WaitForParent(int parentProcessId)
-    {
-        try
-        {
-            using var parent = Process.GetProcessById(parentProcessId);
-            return parent.WaitForExit(120_000);
-        }
-        catch (ArgumentException) { return true; }
     }
 
     internal static string? ConsumeResult()
@@ -180,23 +395,38 @@ internal static class AutomaticUpdater
         {
             Directory.CreateDirectory(Path.GetDirectoryName(ResultPath)!);
             File.WriteAllText(ResultPath, (success ? "成功：" : "失败：") + message, new UTF8Encoding(false));
+            File.AppendAllText(Path.Combine(Path.GetDirectoryName(ResultPath)!, "update-history.log"),
+                $"{DateTimeOffset.Now:O} {(success ? "成功" : "失败")} {message}{Environment.NewLine}", Encoding.UTF8);
         }
         catch { }
     }
 
-    private static void StartDaemon(string targetExe)
+    private static void StartDaemon(string targetExe, EventWaitHandle ready, UpdateTask? task)
     {
-        using var ready = new EventWaitHandle(false, EventResetMode.AutoReset, DaemonReadyEventName);
         while (ready.WaitOne(0)) { }
-        using var process = Process.Start(new ProcessStartInfo(targetExe, "--daemon")
+        using var process = task?.Enabled == true ? null : Process.Start(new ProcessStartInfo(targetExe, "--daemon")
         {
             UseShellExecute = true,
             WorkingDirectory = Path.GetDirectoryName(targetExe)!
-        }) ?? throw new InvalidOperationException("无法启动更新后的守护进程。");
-        if (!ready.WaitOne(DaemonReadyTimeout))
+        });
+        if (task?.Enabled == true) task.Start();
+        else if (process is null) throw new InvalidOperationException("无法启动更新后的守护进程。");
+        try
         {
-            var detail = process.HasExited ? $"进程已退出，退出码 {process.ExitCode}" : "等待就绪信号超时";
-            throw new InvalidOperationException("守护进程未确认就绪：" + detail);
+            if (!ready.WaitOne(DaemonReadyTimeout))
+                throw new InvalidOperationException("等待守护就绪信号超时。");
+            Thread.Sleep(300);
+            if (CountInstalledProcesses(targetExe) != 1)
+                throw new InvalidOperationException("未确认目标路径的单个守护进程就绪。");
+        }
+        catch
+        {
+            if (process is { HasExited: false })
+            {
+                process.Kill();
+                if (!process.WaitForExit(10_000)) throw new InvalidOperationException("未能停止启动失败的守护。");
+            }
+            throw;
         }
     }
 
@@ -252,7 +482,21 @@ internal static class AutomaticUpdater
         return roots[0];
     }
 
-    internal static void ApplyFiles(string stagedRoot, string targetRoot, string expectedExeSha256, string? backupRoot = null)
+    private static string[] PackageFiles(string root) => Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+        .Select(path => Path.GetRelativePath(root, path)).ToArray();
+
+    private static void ValidatePackage(UpdateApplyPlan plan)
+    {
+        var files = PackageFiles(plan.StagedRoot);
+        if (files.Length != plan.FileHashes.Count ||
+            files.Any(path => !AllowedPackageFiles.Contains(path) || !plan.FileHashes.TryGetValue(path, out var digest) ||
+                !string.Equals(Sha256File(Path.Combine(plan.StagedRoot, path)), digest, StringComparison.OrdinalIgnoreCase)) ||
+            RuntimeFiles.Any(name => !plan.FileHashes.ContainsKey(Path.Combine("release", name))))
+            throw new InvalidDataException("暂存文件清单或哈希校验失败。");
+    }
+
+    internal static void ApplyFiles(string stagedRoot, string targetRoot, string expectedExeSha256, string? backupRoot = null,
+        Action? afterInstall = null, Action? beforeRollback = null, Dictionary<string, string>? expectedFiles = null)
     {
         stagedRoot = Path.GetFullPath(stagedRoot);
         targetRoot = Path.GetFullPath(targetRoot);
@@ -264,48 +508,83 @@ internal static class AutomaticUpdater
         backupRoot ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "WorkBuddyAutoClaim", "update-backups", DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
         backupRoot = Path.GetFullPath(backupRoot);
-        var changes = new List<(string Target, bool Existed, string? Backup)>();
+        var config = Path.Combine(targetRoot, "release", "config.json");
+        RejectReparsePoints(config);
+        RejectReparsePoints(backupRoot);
+        var configHash = File.Exists(config) ? Sha256File(config) : null;
+        var changes = new List<(string Source, string Target, string? Backup, string Digest)>();
+        var applied = 0;
+        var starting = false;
         try
         {
             foreach (var source in files)
             {
                 var relative = Path.GetRelativePath(stagedRoot, source);
-                if (string.Equals(relative, Path.Combine("release", "config.json"), StringComparison.OrdinalIgnoreCase) ||
-                    relative.EndsWith("state.json", StringComparison.OrdinalIgnoreCase) ||
-                    relative.EndsWith("run-status.json", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!AllowedPackageFiles.Contains(relative))
+                    throw new InvalidDataException("更新包包含未允许的文件：" + relative);
                 var target = Path.GetFullPath(Path.Combine(targetRoot, relative));
                 if (!target.StartsWith(targetRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
                         StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("更新文件目标越界。");
-                var existed = File.Exists(target);
+                RejectReparsePoints(target);
                 string? backup = null;
-                if (existed)
+                if (File.Exists(target))
                 {
                     backup = Path.Combine(backupRoot, relative);
                     Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
                     File.Copy(target, backup, overwrite: false);
+                    if (Sha256File(target) != Sha256File(backup)) throw new IOException("旧文件备份校验失败。");
                 }
-                changes.Add((target, existed, backup));
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                var temporary = target + ".update-new";
+                var digest = expectedFiles is { Count: > 0 } ? expectedFiles[relative] : Sha256File(source);
+                changes.Add((source, target, backup, digest));
+            }
+            if (configHash is not null)
+            {
+                var savedConfig = Path.Combine(backupRoot, "release", "config.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(savedConfig)!);
+                File.Copy(config, savedConfig);
+                if (Sha256File(savedConfig) != configHash) throw new IOException("配置备份校验失败。");
+            }
+            foreach (var change in changes)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(change.Target)!);
+                var temporary = change.Target + ".update-" + Guid.NewGuid().ToString("N");
                 try
                 {
-                    File.Copy(source, temporary, overwrite: true);
-                    File.Move(temporary, target, overwrite: true);
+                    File.Copy(change.Source, temporary);
+                    if (!string.Equals(Sha256File(temporary), change.Digest, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("更新文件哈希校验失败。");
+                    File.Move(temporary, change.Target, overwrite: true);
+                    applied++;
+                    if (!string.Equals(Sha256File(change.Target), change.Digest, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("安装文件哈希校验失败。");
                 }
                 finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
             }
             var installedExe = Path.Combine(targetRoot, "release", "WorkBuddyAutoClaim.exe");
             if (!string.Equals(Sha256File(installedExe), expectedExeSha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("更新后的 EXE 哈希校验失败。");
+            if ((File.Exists(config) ? Sha256File(config) : null) != configHash)
+                throw new IOException("更新期间配置发生变化。");
+            starting = true;
+            afterInstall?.Invoke();
         }
         catch (Exception original)
         {
             var rollbackErrors = new List<Exception>();
-            foreach (var change in changes.AsEnumerable().Reverse())
+            if (starting)
+            {
+                try { beforeRollback?.Invoke(); }
+                catch (Exception ex) { rollbackErrors.Add(ex); }
+            }
+            foreach (var change in changes.Take(applied).Reverse())
             {
                 try
                 {
-                    if (change.Existed && change.Backup is not null) File.Copy(change.Backup, change.Target, overwrite: true);
+                    if (change.Backup is not null)
+                    {
+                        File.Copy(change.Backup, change.Target, overwrite: true);
+                        if (Sha256File(change.Backup) != Sha256File(change.Target)) throw new IOException("回滚文件校验失败。");
+                    }
                     else if (File.Exists(change.Target)) File.Delete(change.Target);
                 }
                 catch (Exception rollbackError) { rollbackErrors.Add(rollbackError); }
@@ -314,6 +593,16 @@ internal static class AutomaticUpdater
                 throw new InvalidOperationException("更新失败，且回滚未完全成功，请从 update-backups 手动恢复。",
                     new AggregateException([original, .. rollbackErrors]));
             throw;
+        }
+    }
+
+    private static void RejectReparsePoints(string path)
+    {
+        for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
+        {
+            if ((File.Exists(current) || Directory.Exists(current)) &&
+                (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("更新目录包含重解析点。");
         }
     }
 
@@ -399,10 +688,15 @@ internal static class AutomaticUpdater
 
 internal static class AutomaticUpdateSelfTests
 {
+    internal static int RunOfflineProbe() =>
+        File.Exists(Path.Combine(AppContext.BaseDirectory, "update-test.fixture")) &&
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "config.json")) == "preserve-me" &&
+        !File.Exists(Path.Combine(AppContext.BaseDirectory, "reject-start.fixture")) ? 0 : 1;
+
     internal static int RunPublic()
     {
         Run();
-        Console.WriteLine("自动更新离线测试通过：版本选择、GitHub digest、ZIP 防穿越、配置保留与文件替换正常。未连接 GitHub，未替换当前程序。");
+        Console.WriteLine("自动更新离线测试通过：版本与包校验、单次提权入口、替换及启动失败回滚。");
         return 0;
     }
 
@@ -473,6 +767,11 @@ internal static class AutomaticUpdateSelfTests
                 throw new InvalidOperationException("更新交接必须等待父进程、替换文件、恢复守护并记录成功结果。");
 
             File.WriteAllText(Path.Combine(handoffTarget, "release", "WorkBuddyAutoClaim.exe"), "old-again", Encoding.UTF8);
+            if (AutomaticUpdater.ExecuteApplyPlan(plan, _ => false,
+                    _ => throw new InvalidOperationException("旧进程未退出时不得启动其他守护。"),
+                    (_, _) => { }, Path.Combine(temp, "handoff-timeout-backup")) != 3 ||
+                File.ReadAllText(Path.Combine(handoffTarget, "release", "WorkBuddyAutoClaim.exe"), Encoding.UTF8) != "old-again")
+                throw new InvalidOperationException("未完成旧守护交接时不得修改安装文件。");
             started = false;
             applySuccess = null;
             plan.ExpectedExeSha256 = new string('0', 64);
@@ -491,11 +790,15 @@ internal static class AutomaticUpdateSelfTests
                 throw new InvalidOperationException("替换与旧守护恢复同时失败时必须明确报告并返回独立退出码。");
 
             plan.ExpectedExeSha256 = exeHash;
+            var starts = 0;
             var restartFailure = AutomaticUpdater.ExecuteApplyPlan(plan, _ => true,
-                _ => throw new InvalidOperationException("fixture restart failure"), (_, success) => applySuccess = success,
+                _ => { if (++starts == 1) throw new InvalidOperationException("fixture restart failure"); },
+                (_, success) => applySuccess = success,
                 Path.Combine(temp, "handoff-restart-backup"));
-            if (restartFailure != 4 || applySuccess != false)
-                throw new InvalidOperationException("安装完成但守护重启失败时必须单独报告，不能声称已回滚。");
+            if (restartFailure != 1 || starts != 2 || applySuccess != false ||
+                File.ReadAllText(Path.Combine(handoffTarget, "release", "WorkBuddyAutoClaim.exe"), Encoding.UTF8) != "old-again")
+                throw new InvalidOperationException("新版守护重启失败后必须恢复文件并启动旧版守护。");
+            RunProcessTransaction(temp);
 
             var malicious = Path.Combine(temp, "malicious.zip");
             using (var archive = ZipFile.Open(malicious, ZipArchiveMode.Create))
@@ -506,6 +809,65 @@ internal static class AutomaticUpdateSelfTests
             if (!blocked) throw new InvalidOperationException("更新器必须拒绝 ZIP 路径穿越。");
         }
         finally { Directory.Delete(temp, recursive: true); }
+    }
+
+    private static void RunProcessTransaction(string temp)
+    {
+        var staged = Path.Combine(temp, "process-source");
+        var target = Path.Combine(temp, "process-target");
+        var stagedRelease = Directory.CreateDirectory(Path.Combine(staged, "release")).FullName;
+        var targetRelease = Directory.CreateDirectory(Path.Combine(target, "release")).FullName;
+        foreach (var file in Directory.GetFiles(AppContext.BaseDirectory))
+        {
+            var name = Path.GetFileName(file);
+            if (name != "WorkBuddyAutoClaim.exe" && name != "WorkBuddyAutoClaim.dll" &&
+                !name.EndsWith(".deps.json", StringComparison.Ordinal) &&
+                !name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal)) continue;
+            File.Copy(file, Path.Combine(stagedRelease, name));
+            File.Copy(file, Path.Combine(targetRelease, name));
+        }
+        var executable = Path.Combine(targetRelease, "WorkBuddyAutoClaim.exe");
+        File.WriteAllText(Path.Combine(targetRelease, "update-test.fixture"), "");
+        File.WriteAllText(Path.Combine(targetRelease, "config.json"), "preserve-me");
+        File.WriteAllText(Path.Combine(staged, "README.md"), "new");
+        var readme = Path.Combine(target, "README.md");
+        File.WriteAllText(readme, "old");
+        var plan = new UpdateApplyPlan
+        {
+            StagedRoot = staged, TargetRoot = target,
+            ExpectedExeSha256 = Sha256(Path.Combine(stagedRelease, "WorkBuddyAutoClaim.exe"))
+        };
+        var elevated = AutomaticUpdater.CreateWorkerStartInfo(executable, "plan with spaces.json", true);
+        var standard = AutomaticUpdater.CreateWorkerStartInfo(executable, "plan with spaces.json", false);
+        if (!elevated.UseShellExecute || elevated.Verb != "runas" || standard.UseShellExecute || standard.Verb != "" ||
+            !elevated.ArgumentList.SequenceEqual(new[] { "--apply-update", "plan with spaces.json" }))
+            throw new InvalidOperationException("权限交接必须由一个更新器入口执行。");
+        void Probe(string path, bool fail)
+        {
+            var marker = Path.Combine(targetRelease, "reject-start.fixture");
+            if (fail) File.WriteAllText(marker, "");
+            try
+            {
+                using var process = Process.Start(new ProcessStartInfo(path, "--update-offline-probe") { UseShellExecute = false })
+                    ?? throw new InvalidOperationException("隔离探针启动失败。");
+                if (!process.WaitForExit(5_000))
+                {
+                    process.Kill();
+                    process.WaitForExit();
+                    throw new TimeoutException("隔离探针超时。");
+                }
+                if (process.ExitCode != 0) throw new InvalidOperationException("隔离探针返回失败。");
+            }
+            finally { if (fail) File.Delete(marker); }
+        }
+        var starts = 0;
+        if (AutomaticUpdater.ExecuteApplyPlan(plan, _ => true, path => Probe(path, ++starts == 1),
+                (_, _) => { }, Path.Combine(temp, "process-rollback-backup")) != 1 ||
+            starts != 2 || File.ReadAllText(readme) != "old")
+            throw new InvalidOperationException("真实子进程启动失败后必须恢复旧版并重新启动。");
+        if (AutomaticUpdater.ExecuteApplyPlan(plan, _ => true, path => Probe(path, false),
+                (_, _) => { }, Path.Combine(temp, "process-success-backup")) != 0 || File.ReadAllText(readme) != "new")
+            throw new InvalidOperationException("真实子进程确认就绪后应保留新版。");
     }
 
     private static string Sha256(string path)
