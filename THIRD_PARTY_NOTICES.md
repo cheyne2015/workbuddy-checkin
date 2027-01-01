@@ -7,6 +7,7 @@ The API session discovery, encrypted credential compatibility, WorkBuddy daily c
 - Project: `88lin/workbuddy-auto-signin`
 - Source: https://github.com/88lin/workbuddy-auto-signin
 - Pinned source commit: `cb2bf1f02db8900922dc0f06090cdb7334d45ff5`
+- Windows runtime and credential compatibility references: `v1.8.9` and upstream pull request [#73](https://github.com/88lin/workbuddy-auto-signin/pull/73)
 - License: MIT
 
 ```text

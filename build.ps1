@@ -6,7 +6,8 @@ Copy-Item (Join-Path $here 'config.example.json') (Join-Path $here 'release\conf
 
 $releaseDirectory = Join-Path $here 'release'
 $artifactDirectory = Join-Path $here 'artifacts'
-$packageName = 'WorkBuddyAutoClaim-v1.3.6'
+[xml]$project = Get-Content -LiteralPath (Join-Path $here 'WorkBuddyAutoClaim.csproj') -Raw
+$packageName = 'WorkBuddyAutoClaim-v' + $project.Project.PropertyGroup.Version
 $packagePath = Join-Path $artifactDirectory ($packageName + '.zip')
 $temporaryPackagePath = Join-Path $artifactDirectory ($packageName + '.' + [Guid]::NewGuid().ToString('N') + '.tmp')
 $backupPackagePath = Join-Path $artifactDirectory ($packageName + '.' + [Guid]::NewGuid().ToString('N') + '.previous.tmp')

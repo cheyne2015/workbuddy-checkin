@@ -83,7 +83,7 @@ internal static class WorkBuddyApiFastPath
     private const int MaximumResponseBytes = 131_072;
     private static readonly Regex TokenPattern = new(@"\A[A-Za-z0-9._~+/\-]+=*\z", RegexOptions.CultureInvariant);
 
-    internal static ApiSessionLoadResult LoadSession(Config config)
+    internal static ApiSessionLoadResult LoadSession(Config config, Action? waitBeforeRetry = null)
     {
         string? authPath = FindAuthFile(config);
         if (authPath is null)
@@ -96,18 +96,29 @@ internal static class WorkBuddyApiFastPath
             try
             {
                 var info = new FileInfo(authPath);
-                if (info.Length is <= 0 or > MaximumAuthFileBytes)
+                if (info.Length > MaximumAuthFileBytes || (info.Length == 0 && !RecentlyWritten(info)))
                     return new ApiSessionLoadResult(null, "WorkBuddy 登录会话格式无效，转入 OCR 保底。", FallbackReason: "会话文件大小异常");
-                document = JsonDocument.Parse(File.ReadAllText(authPath, Encoding.UTF8));
-                break;
+                var candidate = JsonDocument.Parse(File.ReadAllText(authPath, Encoding.UTF8));
+                if (attempt < 3 && RecentlyWritten(info) && IsIncompleteSession(candidate.RootElement))
+                    candidate.Dispose();
+                else
+                {
+                    document = candidate;
+                    break;
+                }
             }
             catch (UnauthorizedAccessException ex) { lastReadError = ex; }
             catch (IOException ex) { lastReadError = ex; }
             catch (JsonException)
             {
-                return new ApiSessionLoadResult(null, "WorkBuddy 登录会话格式无效，转入 OCR 保底。", FallbackReason: "会话 JSON 无效");
+                if (attempt == 3 || !RecentlyWritten(new FileInfo(authPath)))
+                    return new ApiSessionLoadResult(null, "WorkBuddy 登录会话格式无效，转入 OCR 保底。", FallbackReason: "会话 JSON 无效");
             }
-            if (attempt < 3) Thread.Sleep(TimeSpan.FromSeconds(2));
+            if (attempt < 3)
+            {
+                if (waitBeforeRetry is null) Thread.Sleep(TimeSpan.FromSeconds(2));
+                else waitBeforeRetry();
+            }
         }
         if (document is null)
             return new ApiSessionLoadResult(null,
@@ -577,9 +588,63 @@ internal static class WorkBuddyApiFastPath
     {
         if (!string.IsNullOrWhiteSpace(config.ApiAuthFilePath))
             return File.Exists(config.ApiAuthFilePath) ? Path.GetFullPath(config.ApiAuthFilePath) : null;
-        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var path = Path.Combine(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info");
-        return File.Exists(path) ? path : null;
+        return FindDesktopAuthFile(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+    }
+
+    internal static string? FindDesktopAuthFile(string profile, string local)
+    {
+        var migrated = Path.Combine(profile, ".workbuddy", "auth", "workbuddy-desktop.info");
+        if (File.Exists(migrated)) return migrated;
+        var legacy = Path.Combine(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info");
+        return File.Exists(legacy) ? legacy : null;
+    }
+
+    private static bool RecentlyWritten(FileInfo file)
+    {
+        var age = DateTime.UtcNow - file.LastWriteTimeUtc;
+        return age >= TimeSpan.Zero && age <= TimeSpan.FromSeconds(10);
+    }
+
+    private static bool IsIncompleteSession(JsonElement root) =>
+        !TryGetObject(root, "auth", out var auth) ||
+        !TryGetObject(root, "account", out var account) ||
+        !account.TryGetProperty("uid", out _) ||
+        !auth.TryGetProperty("accessToken", out _);
+
+    private static string ResolveCredentialRuntime(string executable)
+    {
+        var fullPath = Path.GetFullPath(executable);
+        if (!string.Equals(Path.GetFileName(fullPath), "WorkBuddy.exe", StringComparison.OrdinalIgnoreCase))
+            return fullPath;
+        var directory = Path.GetDirectoryName(fullPath)!;
+        var versions = Path.Combine(directory, "versions");
+        var record = Path.Combine(directory, "activation.record");
+        if (!Directory.Exists(versions) && !File.Exists(record))
+            return fullPath;
+
+        try
+        {
+            using var stream = File.OpenRead(record);
+            if (stream.Length <= 4096)
+            {
+                using var reader = new StreamReader(stream);
+                var format = reader.ReadLine();
+                reader.ReadLine();
+                reader.ReadLine();
+                var active = reader.ReadLine();
+                if (format == "WB-ACTIVATION-1" && active is not null &&
+                    Regex.IsMatch(active, @"\A[0-9]+\.[0-9]+\.[0-9]+\z", RegexOptions.CultureInvariant))
+                {
+                    var runtime = Path.Combine(versions, active, "WorkBuddy-app.exe");
+                    if (File.Exists(runtime)) return runtime;
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        throw new ApiCredentialException("找不到 WorkBuddy 当前激活版本的凭据运行时");
     }
 
     private static string ResolveToken(JsonElement element, string workBuddyPath)
@@ -691,7 +756,7 @@ internal static class WorkBuddyApiFastPath
 
     internal static ProcessStartInfo CreateCredentialHelperStartInfo(string executable, string? scriptPrefix = null)
     {
-        var startInfo = new ProcessStartInfo(executable)
+        var startInfo = new ProcessStartInfo(ResolveCredentialRuntime(executable))
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -1021,7 +1086,7 @@ process.stdin.on('end',()=>{ try { const request=JSON.parse(utf8(Buffer.concat(c
         }
     }
 
-    private sealed class ApiCredentialException(string safeReason) : Exception
+    internal sealed class ApiCredentialException(string safeReason) : Exception
     {
         internal string SafeReason { get; } = safeReason;
     }
@@ -1113,6 +1178,8 @@ internal static class WorkBuddyApiSelfTests
             throw new InvalidOperationException("HTTP 429 的 Retry-After 必须限制为最多 60 秒且不得转 OCR。");
         if (!WorkBuddyApiFastPath.IsValidToken("abc.DEF_123-xy") || WorkBuddyApiFastPath.IsValidToken("secret token"))
             throw new InvalidOperationException("令牌格式验证回归失败。");
+        VerifyVersionedHelper();
+        VerifyMigratedSession();
         var helper = WorkBuddyApiFastPath.CreateCredentialHelperStartInfo(config.WorkBuddyPath);
         if (helper.UseShellExecute || !helper.CreateNoWindow || helper.Environment.Keys.Any(key =>
                 key.StartsWith("NODE_", StringComparison.OrdinalIgnoreCase) ||
@@ -1120,8 +1187,8 @@ internal static class WorkBuddyApiSelfTests
                 key.StartsWith("ELECTRON_", StringComparison.OrdinalIgnoreCase) && key != "ELECTRON_RUN_AS_NODE") ||
             helper.Environment["ELECTRON_RUN_AS_NODE"] != "1")
             throw new InvalidOperationException("凭据助手必须隐藏运行并清理继承的 Node/Electron/WorkBuddy 环境变量。");
-        if (File.Exists(config.WorkBuddyPath))
-            WorkBuddyApiFastPath.VerifyEncryptedCredentialFixture(config.WorkBuddyPath);
+        if (File.Exists(helper.FileName))
+            WorkBuddyApiFastPath.VerifyEncryptedCredentialFixture(helper.FileName);
         if (!WorkBuddyApiFastPath.IsCompatibilityFailure("领取响应结构变化") ||
             WorkBuddyApiFastPath.IsCompatibilityFailure("网络失败"))
             throw new InvalidOperationException("只有接口兼容性失败才应触发上游人工更新检查。");
@@ -1204,6 +1271,72 @@ internal static class WorkBuddyApiSelfTests
         finally
         {
             Directory.Delete(unknownHostDirectory, recursive: true);
+        }
+    }
+
+    private static void VerifyVersionedHelper()
+    {
+        var directory = Directory.CreateTempSubdirectory("WorkBuddyRuntimeTest-");
+        try
+        {
+            var launcher = Path.Combine(directory.FullName, "WorkBuddy.exe");
+            var current = Directory.CreateDirectory(Path.Combine(directory.FullName, "versions", "5.13.2"));
+            var runtime = Path.Combine(current.FullName, "WorkBuddy-app.exe");
+            File.WriteAllText(launcher, "");
+            File.WriteAllText(runtime, "");
+            File.WriteAllLines(Path.Combine(directory.FullName, "activation.record"),
+                ["WB-ACTIVATION-1", "1", "healthy", "5.13.2", "-", "0"]);
+            if (WorkBuddyApiFastPath.CreateCredentialHelperStartInfo(launcher).FileName != runtime)
+                throw new InvalidOperationException("凭据助手必须使用激活版本的实际运行时。");
+            File.WriteAllLines(Path.Combine(directory.FullName, "activation.record"),
+                ["WB-ACTIVATION-1", "1", "healthy", "5.13.3", "-", "0"]);
+            try
+            {
+                WorkBuddyApiFastPath.CreateCredentialHelperStartInfo(launcher);
+                throw new InvalidOperationException("激活版本不存在时不得调用根目录启动器或猜测其他版本。");
+            }
+            catch (WorkBuddyApiFastPath.ApiCredentialException) { }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static void VerifyMigratedSession()
+    {
+        var directory = Directory.CreateTempSubdirectory("WorkBuddySessionTest-");
+        try
+        {
+            var profile = directory.FullName;
+            var local = Path.Combine(profile, "local");
+            var legacy = Path.Combine(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info");
+            var migrated = Path.Combine(profile, ".workbuddy", "auth", "workbuddy-desktop.info");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(migrated)!);
+            File.WriteAllText(legacy, "{}");
+            if (WorkBuddyApiFastPath.FindDesktopAuthFile(profile, local) != legacy)
+                throw new InvalidOperationException("旧版客户端仍应使用旧会话路径。");
+            foreach (var incomplete in new[] { "", "{", "{\"auth\":{},\"account\":{}}" })
+            {
+                File.WriteAllText(migrated, incomplete);
+                if (WorkBuddyApiFastPath.FindDesktopAuthFile(profile, local) != migrated)
+                    throw new InvalidOperationException("迁移后的会话必须优先于旧文件。");
+                var result = WorkBuddyApiFastPath.LoadSession(new Config { ApiAuthFilePath = migrated },
+                    () => File.WriteAllText(migrated,
+                        """{"auth":{"accessToken":"fixture.token"},"account":{"uid":"fixture-user"}}"""));
+                if (!result.IsReady)
+                    throw new InvalidOperationException("会话重写期间读到不完整文件后应能重新读取。");
+            }
+            File.WriteAllText(migrated, "{");
+            File.SetLastWriteTimeUtc(migrated, DateTime.UtcNow.AddMinutes(-1));
+            if (WorkBuddyApiFastPath.LoadSession(new Config { ApiAuthFilePath = migrated },
+                    () => throw new InvalidOperationException("旧损坏文件不应触发重写重试。")).IsReady)
+                throw new InvalidOperationException("旧损坏文件不得被当作有效会话。");
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
         }
     }
 
