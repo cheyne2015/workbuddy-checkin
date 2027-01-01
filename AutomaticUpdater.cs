@@ -133,8 +133,13 @@ internal static class AutomaticUpdater
         return new AutomaticUpdateResult(true, true, $"已下载并验证 v{release.Version}，准备自动更新。", release.Version.ToString());
     }
 
-    internal static int ApplyUpdatePlan(string? planPath)
+    internal static int ApplyUpdatePlan(string? planPath) => ApplyUpdatePlan(planPath, null);
+
+    private sealed record IsolatedUpdate(string ReadyEvent, string TaskName, string BackupPath, Action<string, bool> Report);
+
+    private static int ApplyUpdatePlan(string? planPath, IsolatedUpdate? isolated)
     {
+        var report = isolated?.Report ?? WriteResult;
         try
         {
             if (string.IsNullOrWhiteSpace(planPath) || !File.Exists(planPath)) return 2;
@@ -155,13 +160,13 @@ internal static class AutomaticUpdater
             if (!PathsEqual(parent.MainModule?.FileName, targetExe) || parent.SessionId != Process.GetCurrentProcess().SessionId)
                 return 2;
             using var handoff = EventWaitHandle.OpenExisting(plan.HandoffEvent);
-            using var ready = EventWaitHandle.OpenExisting(DaemonReadyEventName);
-            using var task = UpdateTask.Open(targetExe);
+            using var ready = EventWaitHandle.OpenExisting(isolated?.ReadyEvent ?? DaemonReadyEventName);
+            using var task = UpdateTask.Open(targetExe, isolated?.TaskName ?? "WorkBuddy Auto Claim");
             if (IsAdministrator() && task?.Enabled != true)
                 throw new InvalidOperationException("受保护目录需要已启用且指向本安装的普通权限登录任务。");
-            if (IsAdministrator()) VerifyOfficialArchive(plan, updateRoot, targetExe);
+            if (IsAdministrator() && isolated is null) VerifyOfficialArchive(plan, updateRoot, targetExe);
             ValidatePackage(plan);
-            var backup = Path.Combine(Path.GetDirectoryName(ResultPath)!, "update-backups",
+            var backup = isolated?.BackupPath ?? Path.Combine(Path.GetDirectoryName(ResultPath)!, "update-backups",
                 DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(backup);
             task?.SaveDefinition(Path.Combine(backup, "task.xml"));
@@ -170,12 +175,12 @@ internal static class AutomaticUpdater
                 task?.Suspend();
                 handoff.Set();
                 return ExecuteApplyPlan(plan, _ => parent.WaitForExit(120_000) && CountInstalledProcesses(targetExe) == 0,
-                    path => StartDaemon(path, ready, task), WriteResult, backup,
+                    path => StartDaemon(path, ready, task), report, backup,
                     beforeRollback: () => task?.StopForRollback());
             }
             finally { task?.RestoreEnabled(); }
         }
-        catch (Exception ex) { WriteResult("自动更新交接失败：" + ex.Message, success: false); return 1; }
+        catch (Exception ex) { report("自动更新交接失败：" + ex.Message, false); return 1; }
     }
 
     private static void VerifyOfficialArchive(UpdateApplyPlan plan, string updateRoot, string targetExe)
@@ -272,7 +277,7 @@ internal static class AutomaticUpdater
         private dynamic Task => task;
         internal bool Enabled { get; } = enabled;
 
-        internal static UpdateTask? Open(string executable)
+        internal static UpdateTask? Open(string executable, string name)
         {
             object? service = null, folder = null, registered = null, definition = null, actions = null,
                 action = null, principal = null;
@@ -281,7 +286,7 @@ internal static class AutomaticUpdater
                 service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!);
                 ((dynamic)service!).Connect();
                 folder = ((dynamic)service).GetFolder("\\");
-                registered = ((dynamic)folder).GetTask("WorkBuddy Auto Claim");
+                registered = ((dynamic)folder).GetTask(name);
                 definition = ((dynamic)registered).Definition;
                 actions = ((dynamic)definition).Actions;
                 if ((int)((dynamic)actions).Count != 1) return null;
@@ -684,6 +689,71 @@ internal static class AutomaticUpdater
         using var stream = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
+
+#if ISOLATED_UPDATE_TEST
+    internal static int RunIsolatedHarness(string[] args)
+    {
+        if (args.Length == 2 && args[0] == "--isolated-update-worker")
+        {
+            var id = args[1];
+            if (!Guid.TryParseExact(id, "N", out _) || !IsAdministrator()) return 20;
+            var folder = Path.Combine(AppContext.BaseDirectory, "..");
+            var plan = Path.Combine(folder, "apply-plan.json");
+            var evidence = Path.Combine(folder, "evidence.log");
+            File.AppendAllText(evidence, $"worker elevated=true pid={Environment.ProcessId}\n");
+            var result = ApplyUpdatePlan(plan, new IsolatedUpdate("WorkBuddyAutoClaim.TestReady." + id,
+                "WorkBuddyAutoClaim-Update-Test-" + id, Path.Combine(folder, "backup"),
+                (message, success) => File.AppendAllText(evidence, $"result={success} {message}\n")));
+            File.AppendAllText(evidence, $"worker-exit={result}\n");
+            return result;
+        }
+
+        if (args.Length != 1 || args[0] != "--daemon") return 21;
+        var fixture = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "fixture-id.txt"));
+        if (!File.Exists(fixture)) return 22;
+        var fixtureId = File.ReadAllText(fixture).Trim();
+        if (!Guid.TryParseExact(fixtureId, "N", out _)) return 23;
+        var root = Path.GetDirectoryName(fixture)!;
+        var evidencePath = Path.Combine(root, "evidence.log");
+        var flavor = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "config.example.json")).Trim();
+        File.AppendAllText(evidencePath, $"daemon={flavor} pid={Environment.ProcessId} elevated={IsAdministrator()}\n");
+        if (flavor == "new-fails") return 24;
+        using var ready = new EventWaitHandle(false, EventResetMode.AutoReset, "WorkBuddyAutoClaim.TestReady." + fixtureId);
+        var handoffMarker = Path.Combine(root, "handoff-started.fixture");
+        if (flavor == "old" && !File.Exists(handoffMarker))
+        {
+            var plan = new UpdateApplyPlan
+            {
+                ParentProcessId = Environment.ProcessId,
+                TargetRoot = Path.Combine(root, "installed"),
+                StagedRoot = Path.Combine(root, "staged"),
+                HandoffEvent = "WorkBuddyAutoClaim.Update." + Guid.NewGuid().ToString("N")
+            };
+            plan.FileHashes = PackageFiles(plan.StagedRoot).ToDictionary(path => path,
+                path => Sha256File(Path.Combine(plan.StagedRoot, path)), StringComparer.OrdinalIgnoreCase);
+            plan.ExpectedExeSha256 = plan.FileHashes[Path.Combine("release", "WorkBuddyAutoClaim.exe")];
+            File.WriteAllText(Path.Combine(root, "apply-plan.json"), JsonSerializer.Serialize(plan));
+            var trigger = Path.Combine(root, "begin.fixture");
+            for (var i = 0; i < 300 && !File.Exists(trigger); i++) Thread.Sleep(100);
+            if (!File.Exists(trigger)) return 25;
+            File.Delete(trigger);
+            File.WriteAllText(handoffMarker, "");
+            using var handoff = new EventWaitHandle(false, EventResetMode.ManualReset, plan.HandoffEvent);
+            var worker = CreateWorkerStartInfo(Path.Combine(root, "worker", "WorkBuddyAutoClaim.exe"),
+                Path.Combine(root, "apply-plan.json"), true);
+            worker.ArgumentList.Clear();
+            worker.ArgumentList.Add("--isolated-update-worker");
+            worker.ArgumentList.Add(fixtureId);
+            using var process = Process.Start(worker);
+            if (!handoff.WaitOne(TimeSpan.FromSeconds(100))) return 26;
+            File.AppendAllText(evidencePath, "old exited after handoff\n");
+            return 0;
+        }
+        ready.Set();
+        Thread.Sleep(TimeSpan.FromMinutes(3));
+        return 0;
+    }
+#endif
 }
 
 internal static class AutomaticUpdateSelfTests

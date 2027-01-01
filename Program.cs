@@ -51,6 +51,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+#if ISOLATED_UPDATE_TEST
+        return AutomaticUpdater.RunIsolatedHarness(args);
+#else
         var command = args.FirstOrDefault()?.ToLowerInvariant() ?? "--show";
         if (command == "--daemon-ready-probe") return RunDaemonReadyProbe(args);
         if (command == "--apply-update") return AutomaticUpdater.ApplyUpdatePlan(args.Skip(1).FirstOrDefault());
@@ -121,6 +124,7 @@ internal static class Program
             return 1;
         }
         finally { _mutex?.ReleaseMutex(); }
+#endif
     }
 
     private static bool IsInteractiveNonClaimTest(string command) =>
